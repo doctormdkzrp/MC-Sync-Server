@@ -4,6 +4,7 @@ import { spawn, ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { mkTmp } from "./tmp.js";
 
 import { ServerConfig, DirRule } from "../src/config.js";
 
@@ -17,7 +18,7 @@ const DIRS: DirRule[] = [
 
 /** 起真进程、打真接口——专治「能编译、单测绿、但服务起不来」这类入口层 bug。 */
 test("CLI 起服务后能对外服务（/health + /manifest）", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mc-sync-cli-"));
+  const tmp = mkTmp("mc-sync-cli-");
   const repo = path.join(tmp, "repo");
   fs.mkdirSync(path.join(repo, "mods"), { recursive: true });
   fs.mkdirSync(path.join(repo, "config"), { recursive: true });

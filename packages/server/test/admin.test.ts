@@ -3,6 +3,7 @@ import * as assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { mkTmp } from "./tmp.js";
 import * as zlib from "node:zlib";
 import type { FastifyInstance } from "fastify";
 
@@ -109,7 +110,7 @@ interface Ctx {
 }
 
 async function makeCtx(): Promise<Ctx> {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mc-sync-admin-"));
+  const tmp = mkTmp("mc-sync-admin-");
   const repo = path.join(tmp, "repo");
   for (const d of ["mods", "config", "resourcepacks", "journeymap"]) {
     fs.mkdirSync(path.join(repo, d), { recursive: true });

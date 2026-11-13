@@ -11,6 +11,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { mkTmp } from "./tmp.js";
 import * as zlib from "node:zlib";
 
 import { DirRule, ServerConfig } from "../src/config.js";
@@ -42,7 +43,7 @@ interface Ctx {
 }
 
 async function makeCtx(): Promise<Ctx> {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mc-sync-hard-"));
+  const tmp = mkTmp("mc-sync-hard-");
   const repo = path.join(tmp, "repo");
   for (const d of ["mods", "config"]) fs.mkdirSync(path.join(repo, d), { recursive: true });
 
@@ -252,7 +253,7 @@ test("越界操作是 4xx 而不是 500（能从状态码区分攻击与服务�
 // ---------------------------------------------------------------------------
 
 test("state.json 丢了也要能从快照恢复版本号，新快照不被当最老删", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mc-sync-state-"));
+  const tmp = mkTmp("mc-sync-state-");
   const repo = path.join(tmp, "repo");
   fs.mkdirSync(path.join(repo, "mods"), { recursive: true });
   fs.writeFileSync(path.join(repo, "mods", "a.jar"), "a");
@@ -593,7 +594,7 @@ test("改管理台口令：旧口令失效、新口令可用", async () => {
 });
 
 test("口令文件是随机生成的，不再是 admin 这种公共默认值", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mc-sync-token-"));
+  const tmp = mkTmp("mc-sync-token-");
   const repo = path.join(tmp, "repo");
   fs.mkdirSync(repo, { recursive: true });
   const store = new AdminStore(path.join(tmp, "admin"), repo, [], { enabled: true });

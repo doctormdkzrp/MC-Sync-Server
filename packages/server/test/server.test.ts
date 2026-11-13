@@ -4,6 +4,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { mkTmp } from "./tmp.js";
 import * as zlib from "node:zlib";
 
 import { ServerConfig, DirRule } from "../src/config.js";
@@ -110,7 +111,7 @@ interface Ctx {
 }
 
 function makeCtx(dirs: DirRule[], expected: Record<string, string>): Ctx {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mc-sync-test-"));
+  const tmp = mkTmp("mc-sync-test-");
   const repo = path.join(tmp, "repo");
   for (const sub of ["mods", "config", "resourcepacks", "scripts", "journeymap"]) {
     fs.mkdirSync(path.join(repo, sub), { recursive: true });
