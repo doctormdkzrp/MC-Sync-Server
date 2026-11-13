@@ -2,57 +2,95 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { ServerConfig } from "../config.js";
+import { DirRule, McsConfig, ServerConfig, normPosix, resolveWithin } from "../config.js";
 import { AdminStore } from "./store.js";
 
-export interface McsConfig {
-  /** MCSManager 面板地址，如 http://127.0.0.1:23333 */
-  baseUrl?: string;
-  apiKey?: string;
-  daemonId?: string;
-  instanceUuid?: string;
-  /** 服务端实例的 mods 目录（绝对路径） */
-  instanceModsDir?: string;
-  /** 服务端实例的 config 目录（绝对路径） */
-  instanceConfigDir?: string;
-  /** 同步时不允许删的文件名（相对 target 的 basename 白名单） */
-  keepFiles?: string[];
-}
+export type { McsConfig };
 
-export interface SyncPlan {
-  target: { modsDir: string; configDir: string };
+/** 一条目录规则在服务端实例上的差异。 */
+export interface DirDiff {
+  /** 仓库里的目录（或单文件）相对路径 */
+  path: string;
+  /** 实例上的目标绝对路径 */
+  target: string;
+  /** 是否真的会同步（false = 只报告不动作） */
+  synced: boolean;
   adds: string[];
   updates: string[];
   removes: string[];
   unchanged: number;
-  /** config：服务端没有的（不推，只报告） */
-  configSkippedAdds?: string[];
-  /** config：服务端独有的（不动，只报告） */
-  configSkippedRemoves?: string[];
+  /** 不推的：实例上没有对应位置（`syncAdds:false` 时生效） */
+  skippedAdds: string[];
+  /** 不删的：实例上独有的文件 */
+  skippedRemoves: string[];
+  /** 为什么不同步 */
+  note?: string;
+}
+
+export interface SyncPlan {
+  configured: boolean;
+  /** 服务端实例根目录（.minecraft 那种），未配置时为空 */
+  instanceRoot: string;
+  dirs: DirDiff[];
+  /** 汇总，前端直接显示 */
+  totals: { adds: number; updates: number; removes: number; unchanged: number };
+  /** 拍平后的路径清单，方便直接列出「到底动哪些文件」 */
+  adds: string[];
+  updates: string[];
+  removes: string[];
+  /** 只会覆盖、不会新增/删除的项（config 那类规则会进这里） */
+  skippedAdds: string[];
+  skippedRemoves: string[];
+}
+
+export interface ApplyResult {
+  ok: boolean;
+  added: number;
+  updated: number;
+  removed: number;
+  /** 失败项（相对路径 + 原因），ok=false 时前端要列出来 */
+  failed: Array<{ path: string; error: string }>;
+  /** 回滚是否成功 */
+  rolledBack?: boolean;
+  message?: string;
 }
 
 function sha256File(p: string): string {
   return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 }
 
-/** 目录下所有文件（相对路径，POSIX），跳过隐藏项。 */
-function listFiles(absDir: string): string[] {
+/** 临时文件 / 半成品不该被当成正经 mod 列出来（否则 atomicWrite 的 tmp 会被同步出去）。 */
+function isJunkName(name: string): boolean {
+  if (name.startsWith(".")) return true;
+  return /\.(part|tmp|crdownload|download)$/i.test(name) || /\.tmp-\d+-[0-9a-f]+$/i.test(name);
+}
+
+function listFiles(absDir: string, topLevelOnly = false): string[] {
   if (!fs.existsSync(absDir)) return [];
+  if (!fs.statSync(absDir).isDirectory()) return [];
   const out: string[] = [];
   const walk = (rel: string) => {
     const dir = rel ? path.join(absDir, rel) : absDir;
-    for (const de of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (de.name.startsWith(".")) continue;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const de of entries) {
+      if (isJunkName(de.name)) continue;
       const childRel = rel ? `${rel}/${de.name}` : de.name;
-      if (de.isDirectory()) walk(childRel);
-      else if (de.isFile()) out.push(childRel);
+      if (de.isDirectory()) {
+        if (!topLevelOnly) walk(childRel);
+      } else if (de.isFile()) {
+        out.push(childRel);
+      }
     }
   };
   walk("");
   return out;
 }
 
-/** 哈希缓存：按「路径+大小+时间戳」记住，重复预览不重复算，改了自然失效。 */
 const hashCache = new Map<string, string>();
 
 function cachedSha(p: string): string {
@@ -69,17 +107,16 @@ function cachedSha(p: string): string {
 /**
  * 目标是否与来源一致：先比大小，再比内容哈希。
  * 不做「时间戳相近就认了」的捷径——同一毫秒写下的两个不同文件会把捷径骗过去。
- * 「同步」是手动操作，宁慢勿错；重复预览走哈希缓存，不心疼。
  */
 function sameFile(src: string, dst: string): boolean {
   const ss = fs.statSync(src);
   if (!fs.existsSync(dst)) return false;
   const ds = fs.statSync(dst);
   if (ss.size !== ds.size) return false;
+  if (ss.size === 0) return true;
   return cachedSha(src) === cachedSha(dst);
 }
 
-/** 复制并保留源文件的时间戳（下次预览才能走"时间戳一致"的快路径）。 */
 function copyKeepTime(src: string, dst: string): void {
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   fs.copyFileSync(src, dst);
@@ -97,143 +134,308 @@ function backupDirOf(dataDir: string): string {
   return d;
 }
 
-/** 把被覆盖/被删的服务端实例文件留个底（安全网：同步是单向派生的，随时能从仓库重来）。 */
-function backupInstanceFile(dataDir: string, absPath: string): void {
-  try {
-    const dir = backupDirOf(dataDir);
-    const id = `${new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14)}-${crypto.randomBytes(3).toString("hex")}`;
-    fs.writeFileSync(
-      path.join(dir, `${id}.json`),
-      JSON.stringify({ id, target: absPath, size: fs.statSync(absPath).size, savedAt: new Date().toISOString() }, null, 2)
-    );
-    fs.copyFileSync(absPath, path.join(dir, `${id}.blob`));
-  } catch {
-    /* 备份失败不拦主流程，但要留痕 */
-    console.warn(`[mcs] 备份失败：${absPath}`);
-  }
-}
-
 export class McInstance {
-  constructor(private cfg: ServerConfig, private store: AdminStore) {}
+  constructor(
+    private cfg: ServerConfig,
+    private store: AdminStore,
+    /** 生效的目录规则（来自 core.dirs，会随管理台改动变化） */
+    private rulesProvider: () => DirRule[] = () => cfg.dirs ?? []
+  ) {}
 
   private get mcs(): McsConfig {
-    return ((this.cfg as any).mcs ?? {}) as McsConfig;
+    const m = (this.cfg.mcs ?? {}) as McsConfig;
+    // 兼容旧字段名（0.3.x 写在 admin 下面）
+    const legacy = ((this.cfg.admin as any) ?? {}) as Record<string, unknown>;
+    return {
+      ...m,
+      instanceModsDir: m.instanceModsDir || (legacy.mc_instance_mods as string) || undefined,
+      instanceConfigDir: m.instanceConfigDir || (legacy.mc_instance_config as string) || undefined,
+    };
+  }
+
+  /** 实例根目录：优先 mcs.instanceRoot（.minecraft 那种），否则从 mods/config 目录反推。 */
+  instanceRoot(): string {
+    const m = this.mcs;
+    if (m.instanceRoot) return path.resolve(m.instanceRoot);
+    if (m.instanceModsDir) return path.resolve(m.instanceModsDir, "..");
+    if (m.instanceConfigDir) return path.resolve(m.instanceConfigDir, "..");
+    return "";
   }
 
   get configured(): boolean {
     const m = this.mcs;
-    return !!(m.instanceModsDir || m.instanceConfigDir);
+    return !!(m.instanceRoot || m.instanceModsDir || m.instanceConfigDir);
   }
 
-  private modsSrcDir(): string {
-    return path.join(this.store.repoRoot, "mods");
-  }
-
-  private configSrcDir(): string {
-    return path.join(this.store.repoRoot, "config");
-  }
-
-  /** 仓库 → 服务端实例的差异（mods 只算「两边都要/服务端也要」，config 全算）。 */
-  plan(): SyncPlan {
+  /** 规则路径 → 实例上的绝对目录。 */
+  private targetFor(relDir: string): string | null {
     const m = this.mcs;
-    const targetMods = m.instanceModsDir ?? "";
-    const targetConfig = m.instanceConfigDir ?? "";
-    const adds: string[] = [];
-    const updates: string[] = [];
-    const removes: string[] = [];
-    const configSkippedAdds: string[] = [];
-    const configSkippedRemoves: string[] = [];
-    let unchanged = 0;
+    const norm = normPosix(relDir);
+    if (!norm) return null;
+    // 兼容显式指定：mods / config 优先用专门字段
+    if (norm === "mods" && m.instanceModsDir) return path.resolve(m.instanceModsDir);
+    if (norm === "config" && m.instanceConfigDir) return path.resolve(m.instanceConfigDir);
+    const root = this.instanceRoot();
+    if (!root) return null;
+    return path.join(root, ...norm.split("/"));
+  }
 
-    // ---- mods：来源筛类型 ----
-    const srcMods = new Set<string>();
-    for (const rel of listFiles(this.modsSrcDir())) {
-      const type = this.store.resolveType(rel);
-      if (type === "client") continue; // 纯客户端 mod 不进服务端
-      srcMods.add(rel);
-      if (!targetMods) continue;
-      const src = path.join(this.modsSrcDir(), ...rel.split("/"));
-      const dst = path.join(targetMods, ...rel.split("/"));
-      if (!fs.existsSync(dst)) adds.push(rel);
-      else if (!sameFile(src, dst)) updates.push(rel);
-      else unchanged++;
-    }
-    if (targetMods && fs.existsSync(targetMods)) {
-      const keep = new Set((m.keepFiles ?? []).map((s) => s.toLowerCase()));
-      for (const rel of listFiles(targetMods)) {
-        if (rel.includes("/")) continue; // 只看顶层 jar
-        if (keep.has(path.basename(rel).toLowerCase())) continue;
-        if (!srcMods.has(rel)) removes.push(rel);
-      }
+  /**
+   * 哪些规则要推到服务端实例：
+   *  - tier=authoritative 且 mode=mirror（union 层是每人一份的客户端数据，不该进服）
+   *  - owner 是 both 或 server（owner=client 的是纯客户端东西）
+   *  - 不分档案（perAccount 的规则落在 profiles/ 下，不是服务端实例的东西）
+   */
+  private syncableRules(): DirRule[] {
+    return this.rulesProvider().filter((r) => {
+      const tier = (r.tier ?? "authoritative").toLowerCase();
+      const mode = (r.mode ?? "mirror").toLowerCase();
+      const owner = (r.owner ?? "both").toLowerCase();
+      if (tier !== "authoritative" || mode !== "mirror") return false;
+      if (owner === "client") return false;
+      if (r.perAccount) return false;
+      return true;
+    });
+  }
+
+  /** 单条规则的差异。 */
+  private diffRule(rule: DirRule): DirDiff {
+    const relDir = normPosix(rule.path);
+    const target = this.targetFor(relDir);
+    const topLevelOnly = rule.topLevelOnly === true;
+    const out: DirDiff = {
+      path: relDir,
+      target: target ?? "",
+      synced: !!target,
+      adds: [],
+      updates: [],
+      removes: [],
+      unchanged: 0,
+      skippedAdds: [],
+      skippedRemoves: [],
+    };
+    if (!target) {
+      out.note = "没有配置服务端实例路径";
+      return out;
     }
 
-    // ---- config：只覆盖「两边都有的」，不新增不删除 ----
-    // 仓库 config 是客户端全量（上万文件），服务端 config 是它的子集 + 若干服务端专属文件；
-    // 整树镜像会把客户端专属塞进服务端、删掉服务端专属（JourneyMapServer/.bak 等），危险。
-    for (const rel of listFiles(this.configSrcDir())) {
-      if (!targetConfig) continue;
-      const src = path.join(this.configSrcDir(), ...rel.split("/"));
-      const dst = path.join(targetConfig, ...rel.split("/"));
+    const srcAbs = resolveWithin(this.store.repoRoot, relDir);
+    if (srcAbs === null) {
+      out.synced = false;
+      out.note = "规则路径不合法";
+      return out;
+    }
+    // 单文件规则（例如 options.txt 被设成 authoritative）
+    if (fs.existsSync(srcAbs) && fs.statSync(srcAbs).isFile()) {
+      const dst = path.join(target);
       if (!fs.existsSync(dst)) {
-        configSkippedAdds.push(`config/${rel}`);
+        if (rule.syncAdds === false) out.skippedAdds.push(relDir);
+        else out.adds.push(relDir);
+      } else if (!sameFile(srcAbs, dst)) out.updates.push(relDir);
+      else out.unchanged++;
+      out.target = dst;
+      return out;
+    }
+
+    const srcFiles = listFiles(srcAbs, topLevelOnly);
+    const srcSet = new Set(srcFiles);
+    const syncAdds = rule.syncAdds !== false;
+    for (const rel of srcFiles) {
+      if (relDir === "mods") {
+        // mods 目录要按类型过滤：纯客户端 mod 不进服务端
+        if (this.store.resolveType(rel) === "client") continue;
+      }
+      if (rule.exclude && rule.exclude.length) {
+        // exclude 交给服务端组装清单时处理过；这里再兜一层，避免把 .disabled 推上去
+        if (rule.exclude.some((p) => simpleGlob(p, rel))) continue;
+      }
+      const src = path.join(srcAbs, ...rel.split("/"));
+      const dst = path.join(target, ...rel.split("/"));
+      const exists = fs.existsSync(dst);
+      if (!exists && !syncAdds) {
+        // 只覆盖、不新增：实例上没这个文件就跳过（config 常用这个口径）
+        out.skippedAdds.push(rel);
         continue;
       }
-      if (!sameFile(src, dst)) updates.push(`config/${rel}`);
-      else unchanged++;
+      if (!exists) out.adds.push(rel);
+      else if (!sameFile(src, dst)) out.updates.push(rel);
+      else out.unchanged++;
     }
-    if (targetConfig && fs.existsSync(targetConfig)) {
-      for (const rel of listFiles(targetConfig)) {
-        if (!fs.existsSync(path.join(this.configSrcDir(), ...rel.split("/")))) {
-          configSkippedRemoves.push(`config/${rel}`);
+
+    if (fs.existsSync(target)) {
+      const keep = new Set(((this.mcs.keepFiles as string[]) ?? []).map((s) => s.toLowerCase()));
+      for (const rel of listFiles(target, topLevelOnly)) {
+        if (relDir === "mods" && rel.includes("/") && topLevelOnly) continue;
+        if (keep.has(path.basename(rel).toLowerCase())) continue;
+        if (!srcSet.has(rel)) {
+          if (rule.syncRemoves === false) out.skippedRemoves.push(rel);
+          else out.removes.push(rel);
         }
       }
     }
+    out.adds.sort();
+    out.updates.sort();
+    out.removes.sort();
+    return out;
+  }
 
-    adds.sort();
-    updates.sort();
-    removes.sort();
+  plan(): SyncPlan {
+    const dirs = this.configured ? this.syncableRules().map((r) => this.diffRule(r)) : [];
+    const totals = { adds: 0, updates: 0, removes: 0, unchanged: 0 };
+    const adds: string[] = [];
+    const updates: string[] = [];
+    const removes: string[] = [];
+    const skippedAdds: string[] = [];
+    const skippedRemoves: string[] = [];
+    const tag = (d: DirDiff, rel: string): string => (rel ? `${d.path}/${rel}` : d.path);
+    for (const d of dirs) {
+      totals.adds += d.adds.length;
+      totals.updates += d.updates.length;
+      totals.removes += d.removes.length;
+      totals.unchanged += d.unchanged;
+      adds.push(...d.adds.map((r) => tag(d, r)));
+      updates.push(...d.updates.map((r) => tag(d, r)));
+      removes.push(...d.removes.map((r) => tag(d, r)));
+      skippedAdds.push(...d.skippedAdds.map((r) => tag(d, r)));
+      skippedRemoves.push(...d.skippedRemoves.map((r) => tag(d, r)));
+    }
     return {
-      target: { modsDir: targetMods, configDir: targetConfig },
+      configured: this.configured,
+      instanceRoot: this.instanceRoot(),
+      dirs,
+      totals,
       adds,
       updates,
       removes,
-      unchanged,
-      configSkippedAdds,
-      configSkippedRemoves,
+      skippedAdds,
+      skippedRemoves,
     };
   }
 
-  /** 执行同步：复制新增/更新，删掉多余的。被覆盖/删除的实例文件先留底。 */
-  apply(): { added: number; updated: number; removed: number } {
-    const m = this.mcs;
+  /**
+   * 执行同步。
+   * 顺序：先全部备份（覆盖/删除前的旧内容），备份不过就整体不动；
+   * 中途任何一条失败立即停止，把已经改过的按备份回滚。
+   */
+  apply(): ApplyResult {
     const plan = this.plan();
-    const mapToTarget = (rel: string): string => {
-      if (rel.startsWith("config/")) return path.join(m.instanceConfigDir ?? "", ...rel.split("/").slice(1));
-      return path.join(m.instanceModsDir ?? "", ...rel.split("/"));
-    };
-    const mapToSrc = (rel: string): string => {
-      if (rel.startsWith("config/")) return path.join(this.configSrcDir(), ...rel.split("/").slice(1));
-      return path.join(this.modsSrcDir(), ...rel.split("/"));
+    if (!plan.configured) {
+      return { ok: false, added: 0, updated: 0, removed: 0, failed: [], message: "没配置服务端实例路径" };
+    }
+    const backupDir = backupDirOf(this.store.dataDir);
+    const sessionDir = path.join(
+      backupDir,
+      `apply-${new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14)}-${crypto.randomBytes(3).toString("hex")}`
+    );
+    const failed: Array<{ path: string; error: string }> = [];
+    const done: Array<{ dst: string; backup: string | null }> = [];
+    let added = 0;
+    let updated = 0;
+    let removed = 0;
+
+    const backupOne = (dst: string): string | null => {
+      if (!fs.existsSync(dst)) return null;
+      const rel = crypto.createHash("sha1").update(dst).digest("hex").slice(0, 16);
+      const dest = path.join(sessionDir, rel + ".blob");
+      fs.mkdirSync(sessionDir, { recursive: true });
+      fs.copyFileSync(dst, dest);
+      // 留一份元信息，人肉恢复时能对上「这是哪个原文件」
+      fs.writeFileSync(
+        path.join(sessionDir, rel + ".json"),
+        JSON.stringify({ original: dst, size: fs.statSync(dst).size, at: new Date().toISOString() }, null, 2)
+      );
+      return dest;
     };
 
-    for (const rel of plan.adds) {
-      copyKeepTime(mapToSrc(rel), mapToTarget(rel));
+    // 阶段一：把要动的东西全部备份，失败就不动任何文件
+    const work: Array<{ kind: "add" | "update" | "remove"; src: string; dst: string; rel: string }> = [];
+    for (const d of plan.dirs) {
+      if (!d.synced) continue;
+      const srcAbs = resolveWithin(this.store.repoRoot, d.path);
+      if (srcAbs === null) continue;
+      const isSingleFile = fs.existsSync(srcAbs) && fs.statSync(srcAbs).isFile();
+      const join = (base: string, rel: string) =>
+        isSingleFile || !rel ? base : path.join(base, ...rel.split("/"));
+      for (const rel of d.adds) work.push({ kind: "add", src: join(srcAbs, rel), dst: join(d.target, rel), rel: `${d.path}/${rel}` });
+      for (const rel of d.updates) work.push({ kind: "update", src: join(srcAbs, rel), dst: join(d.target, rel), rel: `${d.path}/${rel}` });
+      for (const rel of d.removes) work.push({ kind: "remove", src: join(srcAbs, rel), dst: join(d.target, rel), rel: `${d.path}/${rel}` });
     }
-    for (const rel of plan.updates) {
-      const dst = mapToTarget(rel);
-      if (fs.existsSync(dst)) backupInstanceFile(this.store.dataDir, dst);
-      copyKeepTime(mapToSrc(rel), dst);
+    // 备份只做一次：dst → 备份文件。阶段二直接查这张表，不重复拷。
+    const backups = new Map<string, string>();
+    try {
+      for (const w of work) {
+        if (w.kind === "add") continue;
+        const bk = backupOne(w.dst);
+        if (bk) backups.set(w.dst, bk);
+      }
+    } catch (e: any) {
+      return {
+        ok: false,
+        added: 0,
+        updated: 0,
+        removed: 0,
+        failed: [{ path: "(备份)", error: String(e?.message ?? e) }],
+        message: "备份失败，未做任何改动",
+      };
     }
-    for (const rel of plan.removes) {
-      const dst = mapToTarget(rel);
-      if (fs.existsSync(dst)) backupInstanceFile(this.store.dataDir, dst);
-      fs.rmSync(dst, { force: true });
+
+    // 阶段二：动手，出错就回滚
+    for (const w of work) {
+      try {
+        if (w.kind === "remove") {
+          if (fs.existsSync(w.dst)) {
+            fs.rmSync(w.dst, { force: true });
+            removed++;
+          }
+          done.push({ dst: w.dst, backup: backups.get(w.dst) ?? null });
+        } else {
+          copyKeepTime(w.src, w.dst);
+          if (w.kind === "add") added++;
+          else updated++;
+          done.push({ dst: w.dst, backup: backups.get(w.dst) ?? null });
+        }
+      } catch (e: any) {
+        failed.push({ path: w.rel, error: String(e?.message ?? e) });
+        break; // 一失败就不再往下改，先回滚
+      }
     }
-    return { added: plan.adds.length, updated: plan.updates.length, removed: plan.removes.length };
+
+    let rolledBack: boolean | undefined;
+    if (failed.length) {
+      rolledBack = true;
+      for (const d of done.reverse()) {
+        try {
+          if (d.backup) {
+            fs.mkdirSync(path.dirname(d.dst), { recursive: true });
+            fs.copyFileSync(d.backup, d.dst);
+          } else {
+            fs.rmSync(d.dst, { force: true });
+          }
+        } catch {
+          rolledBack = false;
+        }
+      }
+      return {
+        ok: false,
+        added: 0,
+        updated: 0,
+        removed: 0,
+        failed,
+        rolledBack,
+        message: rolledBack ? "同步失败，已回滚到同步前状态" : "同步失败，且部分文件回滚失败，请检查 mcs-backup",
+      };
+    }
+
+    // 备份没用到就清掉，别在磁盘上堆垃圾
+    try {
+      if (fs.existsSync(sessionDir) && done.every((d) => !d.backup)) fs.rmSync(sessionDir, { recursive: true, force: true });
+    } catch {}
+
+    return { ok: true, added, updated, removed, failed };
   }
 
   // ---- MCSManager ----
-  private async mcsGet(apiPath: string): Promise<any> {
+  private async mcsGet(apiPath: string, timeoutMs = 10000): Promise<any> {
     const m = this.mcs;
     if (!m.baseUrl || !m.apiKey) throw new Error("未配置 MCSManager（mcs.baseUrl / mcs.apiKey）");
     const url = new URL(apiPath, m.baseUrl);
@@ -241,12 +443,11 @@ export class McInstance {
     if (m.daemonId) url.searchParams.set("daemonId", m.daemonId);
     if (m.instanceUuid) url.searchParams.set("uuid", m.instanceUuid);
     const res = await fetch(url, {
-      // 这两个头是 MCSManager 面板接口的硬要求，缺了直接 403
       headers: {
         "X-Requested-With": "XMLHttpRequest",
         "Content-Type": "application/json; charset=utf-8",
       },
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await res.text();
     try {
@@ -256,7 +457,13 @@ export class McInstance {
     }
   }
 
+  get panelConfigured(): boolean {
+    const m = this.mcs;
+    return !!(m.baseUrl && m.apiKey);
+  }
+
   async status(): Promise<{ running: boolean; raw?: any }> {
+    if (!this.panelConfigured) return { running: false, raw: { error: "未配置 MCSManager" } };
     try {
       const data = await this.mcsGet("/api/instance");
       // MCSManager 实例状态：0=停止 1=启动中 2=停止中 3=运行中
@@ -267,23 +474,59 @@ export class McInstance {
     }
   }
 
-  async restart(): Promise<{ ok: boolean; message: string }> {
-    const m = this.mcs;
-    if (!m.instanceModsDir && !m.baseUrl) return { ok: false, message: "未配置 MCSManager，跳过重启（改了 mod/config 需手动重启实例才生效）" };
-    try {
-      const data = await this.mcsGet("/api/protected_instance/restart");
-      // MCSManager 成功返回 {status:200,data:true}；失败 data 是个非空中文串（如"目标实例不存在！"），
-      // 所以只认 status===200，不能拿 data 非空当成功。
-      const ok = data?.status === 200;
-      const detail = typeof data?.data === "string" ? data.data : "";
+  /**
+   * 下发重启。MCSManager 的 restart 接口只代表「任务入队」，
+   * 所以这里再轮询一小会儿确认实例真的回来了，但**不阻塞太久**（最多 ~45 秒）。
+   */
+  async restart(): Promise<{ ok: boolean; message: string; confirmed?: boolean }> {
+    if (!this.panelConfigured) {
       return {
-        ok,
-        message: ok
-          ? "已下发重启指令（实例重启大约 1~2 分钟）"
-          : `重启失败：${detail || JSON.stringify(data).slice(0, 200)}`,
+        ok: false,
+        message: "未配置 MCSManager 面板（mcs.baseUrl / mcs.apiKey），改了 mod/config 需要手动重启实例",
       };
+    }
+    try {
+      const data = await this.mcsGet("/api/protected_instance/restart", 20000);
+      // 成功返回 {status:200,data:true}；失败 data 是个非空中文串，所以只认 status===200
+      if (data?.status !== 200) {
+        const detail = typeof data?.data === "string" ? data.data : JSON.stringify(data).slice(0, 200);
+        return { ok: false, message: `重启失败：${detail}` };
+      }
+      for (let i = 0; i < 15; i++) {
+        await new Promise((r) => setTimeout(r, 3000));
+        const st = await this.status();
+        if (st.running) return { ok: true, message: "实例已重启并回到运行状态", confirmed: true };
+      }
+      return { ok: true, message: "已下发重启指令，但 45 秒内没等到实例恢复运行，请到面板确认", confirmed: false };
     } catch (e: any) {
       return { ok: false, message: `重启失败：${e.message}` };
     }
+  }
+}
+
+/** 极简 glob：只支持 `*`（不跨 `/`）、`**`（跨层级）与结尾后缀，够校验 exclude 用。 */
+function simpleGlob(pattern: string, rel: string): boolean {
+  const p = pattern.replace(/\\/g, "/");
+  let re = "";
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === "*") {
+      if (p[i + 1] === "*") {
+        re += ".*";
+        i++;
+        if (p[i + 1] === "/") i++;
+      } else {
+        re += "[^/]*";
+      }
+    } else if ("\\^$.|?+()[]{}".includes(c)) {
+      re += "\\" + c;
+    } else {
+      re += c;
+    }
+  }
+  try {
+    return new RegExp(`^${re}$`).test(rel);
+  } catch {
+    return false;
   }
 }
