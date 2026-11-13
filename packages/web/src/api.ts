@@ -1,23 +1,32 @@
 // 统一接口封装：fetch + credentials:'include' + 统一错误处理。
-// 路径/字段严格按 docs/ADMIN_API.md。
+// 路径/字段严格按 docs/API-V2.md。
 import type {
   AgentInfo,
   AgentLatest,
   ConfigFile,
   ConfigTreeEntry,
   DirEntry,
+  DirRule,
   HistoryItem,
   InstanceStatus,
   ModItem,
   Overview,
+  PackInfo,
+  PackPreset,
+  PresetApplyResult,
   RecycleItem,
   RecycleSettings,
+  RulesCheck,
+  RulesSaveResult,
+  RulesState,
   SessionResp,
   StrategyApplyResult,
   StrategyMode,
   KeyStyle,
   StrategyState,
+  SyncApplyResult,
   SyncPreview,
+  SystemInfo,
   TimeLike,
   TreeEntry,
 } from './types'
@@ -66,7 +75,7 @@ async function parseResponse<T>(res: Response): Promise<T> {
   return (await res.text()) as unknown as T
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function rawFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const opts: RequestInit = { credentials: 'include', ...init }
   if (opts.body != null && !(opts.body instanceof FormData)) {
     opts.headers = { 'Content-Type': 'application/json', ...(init.headers || {}) }
@@ -77,7 +86,15 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   } catch {
     throw new ApiError(0, '无法连接服务器（网络错误）')
   }
-  return parseResponse<T>(res)
+  if (!res.ok) {
+    // 复用统一错误解析：401 会走 unauthorizedHandler，其余按 {error} 取文案
+    await parseResponse<unknown>(res)
+  }
+  return res
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  return parseResponse<T>(await rawFetch(path, init))
 }
 
 const get = <T>(p: string): Promise<T> => request<T>(p)
@@ -87,6 +104,8 @@ const put = <T>(p: string, body: unknown): Promise<T> => request<T>(p, { method:
 const patch = <T>(p: string, body: unknown): Promise<T> => request<T>(p, { method: 'PATCH', body: JSON.stringify(body) })
 const del = <T>(p: string): Promise<T> => request<T>(p, { method: 'DELETE' })
 const upload = <T>(p: string, fd: FormData): Promise<T> => request<T>(p, { method: 'POST', body: fd })
+/** 二进制下载：走同一套 401/错误处理，避免直链在未登录时弹出裸 JSON */
+const getBlob = async (p: string): Promise<Blob> => (await rawFetch(p)).blob()
 
 const q = (s: string): string => encodeURIComponent(s)
 const qs = (params: Record<string, string | undefined>): string => {
@@ -96,11 +115,35 @@ const qs = (params: Record<string, string | undefined>): string => {
   return s ? `?${s}` : ''
 }
 
+/** 触发浏览器下载（blob 已经拿到，不用再带认证） */
+export function saveBlob(blob: Blob, filename: string): void {
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = filename
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+}
+
+export type AgentOs = 'windows' | 'linux'
+
 export const api = {
   // —— 认证 ——
   session: () => get<SessionResp>('/session'),
   login: (token: string) => post<{ ok: boolean }>('/login', { token }),
   logout: () => post<{ ok: boolean }>('/logout'),
+
+  // —— 系统信息 / 整合包 ——
+  system: () => get<SystemInfo>('/system'),
+  pack: () => get<{ pack: PackInfo; presets: PackPreset[] }>('/pack'),
+  savePack: (body: PackInfo) => put<{ ok: boolean; pack: PackInfo }>('/pack', body),
+
+  // —— 目录规则（可配置性核心）——
+  rules: () => get<RulesState>('/dirs/rules'),
+  validateRules: (rules: DirRule[]) => post<RulesCheck>('/dirs/rules/validate', { rules }),
+  saveRules: (rules: DirRule[] | null) => put<RulesSaveResult>('/dirs/rules', { rules }),
+  resetRules: () => post<RulesSaveResult>('/dirs/rules/reset'),
+  applyPreset: (id: string, apply = true) =>
+    post<PresetApplyResult>('/dirs/rules/preset', { id, apply }),
 
   // —— 总览 ——
   overview: () => get<Overview>('/overview'),
@@ -141,26 +184,53 @@ export const api = {
   restoreRecycle: (id: string) => post<{ ok: boolean; path: string }>(`/recycle/${q(id)}/restore`),
   deleteRecycle: (id: string) => del<{ ok: boolean }>(`/recycle/${q(id)}`),
   purgeRecycle: () => post<{ ok: boolean; removed: number }>('/recycle/purge'),
+  // 后端返回整个 recyclePayload()（settings 带 usedBytes），前端可直接回填
   saveRecycleSettings: (keepDays: number, keepBytes: number) =>
-    put<{ settings: RecycleSettings }>('/recycle/settings', { keepDays, keepBytes }),
+    put<{ items: RecycleItem[]; settings: RecycleSettings }>('/recycle/settings', { keepDays, keepBytes }),
 
   // —— 版本历史 ——
   history: (path: string) => get<{ items: HistoryItem[] }>(`/history?path=${q(path)}`),
-  historyContentUrl: (id: string) => `${API_BASE}/history/${q(id)}/content`,
+  /** 历史版本内容（二进制流，走统一 401 处理） */
+  historyContent: (id: string) => getBlob(`/history/${q(id)}/content`),
   restoreHistory: (id: string) => post<{ ok: boolean; path: string }>(`/history/${q(id)}/restore`),
 
   // —— 清单刷新 / 同步 / 实例 ——
   manifestRefresh: () => post<{ ok: boolean; version: number }>('/manifest/refresh'),
   syncPreview: () => get<SyncPreview>('/sync/preview'),
-  syncApply: () =>
-    post<{ ok: boolean; added: number; updated: number; removed: number; version: number }>('/sync/apply'),
+  // 未配置实例时后端返回非 200 + {ok:false,message}，失败时还有 failed 列表——
+  // 这些信息都在 body 里，比状态码有用，所以这一条不走 request()。
+  syncApply: async (): Promise<SyncApplyResult> => {
+    let res: Response
+    try {
+      res = await fetch(`${API_BASE}/sync/apply`, { method: 'POST', credentials: 'include' })
+    } catch {
+      throw new ApiError(0, '无法连接服务器（网络错误）')
+    }
+    if (res.status === 401) {
+      if (unauthorizedHandler) unauthorizedHandler()
+      throw new ApiError(401, '未登录或登录已过期，请重新登录')
+    }
+    const ctype = res.headers.get('content-type') || ''
+    if (ctype.includes('application/json')) {
+      const data = (await res.json()) as SyncApplyResult
+      if (data && typeof data === 'object' && typeof data.ok === 'boolean') return data
+    }
+    throw new ApiError(res.status, `同步失败（HTTP ${res.status}）`)
+  },
   instanceStatus: () => get<InstanceStatus>('/instance/status'),
   instanceRestart: () => post<{ ok: boolean; message: string }>('/instance/restart'),
 
-  // —— Agent 包 ——
+  // —— Agent 包与分发 ——
   agent: () => get<AgentInfo>('/agent'),
+  agentClients: () => get<{ clients: AgentInfo['clients'] }>('/agent/clients'),
+  deleteAgentClient: (machine: string) => del<{ ok: boolean }>(`/agent/clients/${q(machine)}`),
   uploadAgent: (fd: FormData) => upload<{ ok: boolean; latest: AgentLatest }>('/agent/upload', fd),
-  agentDownloadUrl: () => `${API_BASE}/agent/download`,
+  /** agent jar（二进制流，走统一 401 处理） */
+  agentJar: () => getBlob('/agent/download'),
+  /** 预启动脚本原文（text/plain） */
+  agentPrelaunch: (os: AgentOs) => get<string>(`/agent/prelaunch${qs({ os })}`),
+  /** 一键安装脚本原文（text/plain） */
+  agentInstall: (os: AgentOs) => get<string>(`/agent/install${qs({ os })}`),
 }
 
 export type { TimeLike }

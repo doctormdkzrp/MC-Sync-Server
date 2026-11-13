@@ -96,7 +96,7 @@
     <el-dialog v-model="upload.visible" title="上传 mod" width="640px" @closed="resetUpload">
       <div class="field">
         <label>选择文件（.jar）</label>
-        <input ref="fileInput" type="file" accept=".jar,.zip" style="width: 100%" @change="onFileChange" />
+        <input ref="fileInput" type="file" accept=".jar" style="width: 100%" @change="onFileChange" />
       </div>
       <div class="note" style="margin: -4px 0 10px">
         选好后点“上传并读取信息”，后端会从 jar 里自动读出名字和简介，下面两行可以改。
@@ -135,36 +135,46 @@
     <!-- ============ 同步到 MC 服务端 ============ -->
     <el-dialog v-model="sync.visible" title="同步到 MC 服务端 —— 先看清楚再动手" width="680px">
       <div v-if="sync.loading" class="note">正在计算差异…</div>
-      <template v-else-if="sync.preview">
-        <div class="ok">
-          刚算过一遍：<b>新增 {{ sync.preview.adds.length }} 个</b>、<b>覆盖 {{ sync.preview.updates.length }} 个</b>、<b>删除
-            {{ sync.preview.removes.length }} 个</b>、不动 {{ sync.preview.unchanged }} 个。
+
+      <!-- 没配置服务端实例路径：这不是「0 差异」，必须说清楚 -->
+      <div v-else-if="sync.preview && !sync.preview.configured" class="warn">
+        <b>还没配置服务端实例路径</b>，现在没有可以同步的目标。<br />
+        去 <span class="mono">config.json</span> 里填上 MC 服务端实例目录（或设置对应的环境变量），改完点下面的「重算」。
+        <div style="margin-top: 8px">
+          <button class="btn sm" :disabled="sync.loading" @click="reloadSyncPreview">重算</button>
         </div>
-        <p v-if="sync.preview.target" class="note" style="margin: 8px 0 0">
-          目标：mods → {{ sync.preview.target.modsDir || '—' }} ；config → {{ sync.preview.target.configDir || '—' }}
+      </div>
+
+      <template v-else-if="sync.preview && sync.preview.configured">
+        <div class="ok">
+          刚算过一遍：<b>新增 {{ sync.preview.totals.adds }}</b>、<b>覆盖 {{ sync.preview.totals.updates }}</b>、<b>删除
+            {{ sync.preview.totals.removes }}</b>、不动 {{ sync.preview.totals.unchanged }}。
+        </div>
+        <p class="note" style="margin: 8px 0 0">
+          目标实例：<span class="mono">{{ sync.preview.instanceRoot || '—' }}</span>
         </p>
 
-        <div class="field" style="margin-top: 12px">
-          <label>会被放进服务端 mods 的（新增）</label>
+        <div v-for="d in sync.preview.dirs" :key="d.path" class="field" style="margin-top: 12px">
+          <label>
+            <span class="mono">{{ d.path }}</span>
+            <span class="muted">
+              → {{ d.target }}（新增 {{ d.adds.length }} / 覆盖 {{ d.updates.length }} / 删除
+              {{ d.removes.length }} / 不动 {{ d.unchanged }}）
+            </span>
+            <span v-if="!d.synced" class="pill amber">只报告不动作</span>
+          </label>
+          <div v-if="d.note" class="note">{{ d.note }}</div>
           <ul class="plain">
-            <li v-for="f in sync.preview.adds" :key="f" class="mono">{{ f }}</li>
-            <li v-if="!sync.preview.adds.length">（无变化）</li>
+            <li v-for="f in d.adds" :key="`a-${f}`" class="mono">＋ {{ f }}</li>
+            <li v-for="f in d.updates" :key="`u-${f}`" class="mono">↻ {{ f }}</li>
+            <li v-for="f in d.removes" :key="`r-${f}`" class="mono">－ {{ f }}</li>
+            <li v-if="!d.adds.length && !d.updates.length && !d.removes.length">（无变化）</li>
           </ul>
+          <div v-if="d.skippedAdds || d.skippedRemoves" class="note">
+            不推实例上没有的 {{ d.skippedAdds }} 个，不动实例独有的 {{ d.skippedRemoves }} 个（只覆盖、不增删）
+          </div>
         </div>
-        <div class="field">
-          <label>会被覆盖的（服务端已有的旧版会进历史/回收站）</label>
-          <ul class="plain">
-            <li v-for="f in sync.preview.updates" :key="f" class="mono">{{ f }}</li>
-            <li v-if="!sync.preview.updates.length">（无变化）</li>
-          </ul>
-        </div>
-        <div class="field">
-          <label>会被移进回收站的（服务端多出来的）</label>
-          <ul class="plain">
-            <li v-for="f in sync.preview.removes" :key="f" class="mono">{{ f }}</li>
-            <li v-if="!sync.preview.removes.length">（无——服务端没有多余文件）</li>
-          </ul>
-        </div>
+
         <div class="field">
           <label>只会留在客户端、不会进服务端的（{{ clientMods.length }} 个纯客户端 mod）</label>
           <ul class="plain">
@@ -175,20 +185,6 @@
             <li v-else>（无）</li>
           </ul>
         </div>
-        <div
-          class="field"
-          v-if="sync.preview.configSkippedAdds?.length || sync.preview.configSkippedRemoves?.length"
-        >
-          <label>config 只覆盖、不增删（仓库 config 是客户端全量，不能整树塞给服务端）</label>
-          <ul class="plain">
-            <li v-if="sync.preview.configSkippedAdds?.length" class="mono">
-              服务端没有的 {{ sync.preview.configSkippedAdds.length }} 个 config 文件<b>不推</b>（多为客户端专属）
-            </li>
-            <li v-if="sync.preview.configSkippedRemoves?.length" class="mono">
-              服务端独有的 {{ sync.preview.configSkippedRemoves.length }} 个 config 文件<b>不动</b>（如 JourneyMapServer、.bak 备份）
-            </li>
-          </ul>
-        </div>
         <div class="warn">
           删掉的东西都进回收站、能一键恢复；服务端 mod 改动<b>要重启实例才生效</b>，执行完我会问你要不要顺手重启。
         </div>
@@ -196,7 +192,11 @@
       <div v-else-if="sync.error" class="warn">{{ sync.error }}</div>
       <template #footer>
         <button class="btn" @click="sync.visible = false">取消</button>
-        <button class="btn primary" :disabled="sync.loading || sync.applying || !sync.preview" @click="applySync">
+        <button
+          class="btn primary"
+          :disabled="sync.loading || sync.applying || !sync.preview || !sync.preview.configured"
+          @click="applySync"
+        >
           {{ sync.applying ? '执行中…' : '确认执行' }}
         </button>
       </template>
@@ -476,12 +476,40 @@ async function openSync(): Promise<void> {
   }
 }
 
+/** 配置改过之后在弹窗里重算（未配置时点「重算」会继续提示没配置） */
+async function reloadSyncPreview(): Promise<void> {
+  sync.loading = true
+  sync.error = ''
+  try {
+    sync.preview = await api.syncPreview()
+  } catch (e) {
+    sync.preview = null
+    sync.error = toMessage(e)
+  } finally {
+    sync.loading = false
+  }
+}
+
 async function applySync(): Promise<void> {
   sync.applying = true
   try {
     const res = await api.syncApply()
+    // ok:false 也要看（未配置实例、部分失败、已回滚），不能一律报成功
+    if (!res.ok) {
+      const detail = res.failed?.length
+        ? `\n失败 ${res.failed.length} 项：${res.failed
+            .slice(0, 5)
+            .map((f) => `${f.path}（${f.error}）`)
+            .join('、')}`
+        : ''
+      const head = res.rolledBack ? '同步失败，已回滚，实例保持原样' : '同步没有完成'
+      warn(`${head}：${res.message || '未知原因'}${detail}`)
+      await reload()
+      return
+    }
     sync.visible = false
-    ok(`已完成：新增 ${res.added}、覆盖 ${res.updated}、删除 ${res.removed}（版本 ${res.version}）`)
+    const failedNote = res.failed?.length ? `，${res.failed.length} 项失败` : ''
+    ok(`已完成：新增 ${res.added}、覆盖 ${res.updated}、删除 ${res.removed}（版本 ${res.version ?? '—'}）${failedNote}`)
     await reload()
     await refreshOverview()
     if (await confirmBox('服务端 mod 改动要重启实例才生效，现在顺手重启吗？', '重启实例', '现在重启')) {

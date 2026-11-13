@@ -23,7 +23,7 @@
             <span class="nm">{{ r.node.name }}</span>
             <span v-if="!r.placeholder" style="flex: 1"></span>
             <button
-              v-if="!r.placeholder"
+              v-if="!r.placeholder && canSetStrategy(r.node)"
               class="stgchip"
               :class="chipClass(r.node.strategy || 'shared')"
               :title="strategyTitle(r.node)"
@@ -31,6 +31,14 @@
             >
               {{ chipText(r.node) }}
             </button>
+            <span
+              v-else-if="!r.placeholder && r.node.strategy && r.node.strategy !== 'shared'"
+              class="stgchip"
+              :class="chipClass(r.node.strategy)"
+              :title="strategyTitle(r.node)"
+            >
+              {{ chipText(r.node) }}
+            </span>
           </div>
           <div v-if="!rows.length && !rootLoading" class="ti ph" style="padding-left: 4px">
             {{ rootLoading ? '加载中…' : '没有可编辑的 config 文件' }}
@@ -60,6 +68,7 @@
             这是二进制或超大（&gt;2MB）文件，只读，不能在线改。
           </div>
           <CodeEditor
+            ref="editorRef"
             :key="active"
             v-model="content"
             :readonly="readOnly"
@@ -115,12 +124,20 @@ const children = reactive(new Map<string, ConfigTreeEntry[]>())
 const expanded = reactive(new Set<string>())
 const loading = reactive(new Set<string>())
 const rootLoading = ref(false)
+/** 可设策略的顶层目录（后端 overridableDirs）：只有它下面的路径才允许挑同步方式 */
+const overridableDirs = ref<string[]>([])
 
 const active = ref('')
 const content = ref('')
 const original = ref('')
 const saving = ref(false)
 const meta = reactive<{ size: number; mtime: TimeLike; binary: boolean }>({ size: 0, mtime: null, binary: false })
+/** CodeEditor 会攒 300ms 才把文本抛上来，保存/切换前先冲掉，不然会丢掉最后几个字 */
+const editorRef = ref<{ flush: () => void } | null>(null)
+
+function flushEditor(): void {
+  editorRef.value?.flush()
+}
 
 const dirty = computed(() => active.value !== '' && content.value !== original.value)
 const readOnly = computed(() => meta.binary)
@@ -167,6 +184,26 @@ const rows = computed<Row[]>(() => {
   return out
 })
 
+/**
+ * 这一条能不能设策略：后端要求路径必须在「全服统一目录」的下层（startsWith(`${base}/`)），
+ * base 目录本身反而不行。后端 /config/tree 的 canSetStrategy 对目录一律给 false，不够用，
+ * 所以这里按 overridableDirs 前缀自己算。
+ */
+function canSetStrategy(node: ConfigTreeEntry): boolean {
+  if (!node.path) return false
+  return overridableDirs.value.some((base) => base !== node.path && node.path.startsWith(`${base}/`))
+}
+
+async function loadOverridable(): Promise<void> {
+  try {
+    const st = await api.configStrategy()
+    overridableDirs.value = st.overridableDirs || []
+  } catch {
+    /* 拿不到就当作都不能设，标签退化为只读显示 */
+    overridableDirs.value = []
+  }
+}
+
 async function loadDir(dir: string): Promise<void> {
   if (loading.has(dir)) return
   loading.add(dir)
@@ -184,13 +221,13 @@ async function reload(): Promise<void> {
   children.clear()
   expanded.clear()
   rootLoading.value = true
-  await loadDir('')
+  await Promise.all([loadDir(''), loadOverridable()])
   rootLoading.value = false
 }
 
 onMounted(async () => {
   rootLoading.value = true
-  await loadDir('')
+  await Promise.all([loadDir(''), loadOverridable()])
   rootLoading.value = false
 })
 
@@ -210,12 +247,14 @@ async function onRow(r: Row): Promise<void> {
 
 async function openFile(path: string): Promise<void> {
   if (path === active.value) return
+  flushEditor() // 脏检查要用最新文本，否则最后一个字还没到就会误判「没改动」
   if (dirty.value && !(await confirmBox('当前文件的改动还没保存，切换会丢失改动。继续？', '放弃改动', '放弃并切换'))) {
     return
   }
-  active.value = path
+  // 先取回来再切 active：取失败就保持原来选中的文件，不要留个空编辑器
   try {
     const f = await api.configFile(path)
+    active.value = path
     original.value = f.content ?? ''
     content.value = f.content ?? ''
     meta.size = f.size
@@ -227,6 +266,7 @@ async function openFile(path: string): Promise<void> {
 }
 
 async function save(): Promise<void> {
+  flushEditor() // 把编辑器里还没抛上来的最后几个字先同步过来
   if (!active.value || readOnly.value || !dirty.value) return
   saving.value = true
   try {
@@ -318,6 +358,7 @@ function openStrategyAll(): void {
 
 /** 改完策略：把已经读过的层重读一遍（标签要跟着变），展开状态和正在编辑的文件都不动。 */
 async function onStrategyChanged(): Promise<void> {
+  await loadOverridable()
   const dirs = Array.from(children.keys())
   for (const d of dirs) {
     try {
@@ -335,6 +376,7 @@ async function onRestored(): Promise<void> {
 }
 
 onBeforeRouteLeave(async () => {
+  flushEditor()
   if (!dirty.value) return true
   return confirmBox('Config 有改动还没保存，确定离开？', '未保存的改动', '离开')
 })

@@ -1,12 +1,12 @@
 {
   "name": "@mc-sync/web",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "mc_sync_server 发布管理台前端（Vue 3 + Vite + TypeScript）",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "type-check": "vue-tsc --noEmit"
   },

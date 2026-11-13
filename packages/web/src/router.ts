@@ -17,6 +17,7 @@ const router = createRouter({
         { path: '', redirect: { name: 'mods' } },
         { path: 'mods', name: 'mods', component: () => import('./views/Mods.vue') },
         { path: 'config', name: 'config', component: () => import('./views/Config.vue') },
+        { path: 'rules', name: 'rules', component: () => import('./views/Rules.vue') },
         { path: 'other', name: 'other', component: () => import('./views/Other.vue') },
         { path: 'agent', name: 'agent', component: () => import('./views/Agent.vue') },
         { path: 'recycle', name: 'recycle', component: () => import('./views/Recycle.vue') },

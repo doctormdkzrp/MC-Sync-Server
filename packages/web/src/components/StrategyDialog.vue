@@ -29,7 +29,11 @@
       <div v-if="mode === 'line-union'" class="stg-key">
         <label class="row">
           <span class="lb">行前缀</span>
-          <el-input v-model="linePrefix" placeholder="留空＝不限行首（推荐）" style="width: 220px" />
+          <el-input
+            v-model="linePrefix"
+            :placeholder="keyStyle === 'prefix' ? '必填，例如 key_' : '留空＝不限行首（推荐）'"
+            style="width: 220px"
+          />
         </label>
         <label class="row">
           <span class="lb">取键方式</span>
@@ -44,8 +48,12 @@
         </p>
       </div>
 
-      <p v-if="mode !== inheritedMode" class="warn" style="margin: 10px 0 0">
+      <p v-if="changed" class="warn" style="margin: 10px 0 0">
         {{ hint }}
+      </p>
+      <p v-else-if="ownIsInherited" class="note" style="margin: 10px 0 0">
+        这一条现在是<b>跟上层目录走</b>（{{ modeLabel(currentEffective) }}）。要单独定就在这里选一个再应用；
+        不改就保持继承。
       </p>
     </div>
 
@@ -79,8 +87,8 @@
     <template #footer>
       <span class="muted" style="float: left; font-size: 12px">{{ footerHint }}</span>
       <button class="btn" @click="emit('update:visible', false)">关闭</button>
-      <button v-if="path" class="btn primary" :disabled="busy || mode === inheritedMode" @click="apply()">
-        {{ busy ? '应用中…' : '应用' }}
+      <button v-if="path" class="btn primary" :disabled="busy || !changed" @click="apply()">
+        {{ busy ? '应用中…' : changed ? '应用' : '未改变' }}
       </button>
     </template>
   </el-dialog>
@@ -113,7 +121,26 @@ const keyStyle = ref<KeyStyle>('option')
 const busy = ref(false)
 
 const isDir = computed(() => props.isDir)
-const inheritedMode = computed<StrategyMode>(() => props.ownMode ?? 'shared')
+
+/** 当前真正生效的方式（可能是从上层继承来的） */
+const currentEffective = computed<StrategyMode>(() => props.currentMode ?? 'shared')
+/** 这一条自己没设过、方式是上层给的 */
+const ownIsInherited = computed(() => props.ownMode === undefined && currentEffective.value !== 'shared')
+
+/**
+ * 有没有改动。「应用」只在真改了才可点：
+ * 一打开就把继承值当成「已选」并允许保存，会把上层规则固化成这一条自己的 override。
+ */
+const changed = computed(() => {
+  if (!props.path) return false
+  if (mode.value !== currentEffective.value) return true
+  // 方式没变，但「按项合并」的行前缀/取键方式改过 —— 也是要写一条自己的 override
+  if (mode.value === 'line-union') {
+    return linePrefix.value !== (props.inheritedPrefix ?? '') || keyStyle.value !== (props.inheritedKeyStyle ?? 'option')
+  }
+  return false
+})
+
 const hint = computed(() =>
   mode.value === 'union'
     ? '切「每人一份」时，会按现在这份全服统一的内容，给每个已有档案铺一份底稿：之后各改各的，谁也不会把谁盖回去。'
@@ -123,7 +150,7 @@ const hint = computed(() =>
 )
 const footerHint = computed(() => {
   if (!props.path) return ''
-  return inheritedMode.value === 'shared' ? '当前：全服统一' : `当前：${modeLabel(inheritedMode.value)}`
+  return currentEffective.value === 'shared' ? '当前：全服统一' : `当前：${modeLabel(currentEffective.value)}`
 })
 
 function modeLabel(m: StrategyMode): string {
@@ -157,6 +184,11 @@ async function apply(target?: string, force?: StrategyMode): Promise<void> {
   const p = target ?? props.path
   if (!p) return
   const m = force ?? mode.value
+  // 后端会把这条路挡成 400，这里先说清楚，别等报错
+  if (m === 'line-union' && keyStyle.value === 'prefix' && !linePrefix.value.trim()) {
+    fail('「按键行」取键方式必须填行前缀（例如 key_）')
+    return
+  }
   busy.value = true
   try {
     const res = await api.setConfigStrategy({

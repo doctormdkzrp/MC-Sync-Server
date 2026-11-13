@@ -71,7 +71,7 @@ import { api } from '../api'
 import { refreshOverview } from '../store'
 import { basename, bytesToGb, fmtBytes, fmtTime, gbToBytes } from '../format'
 import { confirmBox, fail, ok, toMessage } from '../ui'
-import type { RecycleItem } from '../types'
+import type { RecycleItem, RecycleSettings } from '../types'
 
 const items = ref<RecycleItem[]>([])
 const loading = ref(false)
@@ -91,11 +91,7 @@ async function load(): Promise<void> {
   try {
     const res = await api.recycle()
     items.value = res.items || []
-    if (res.settings) {
-      keepDays.value = res.settings.keepDays ?? 30
-      keepGB.value = bytesToGb(res.settings.keepBytes ?? 0)
-      usedBytes.value = res.settings.usedBytes ?? 0
-    }
+    applySettings(res.settings)
   } catch (e) {
     fail(toMessage(e))
   } finally {
@@ -103,18 +99,24 @@ async function load(): Promise<void> {
   }
 }
 
+/** 后端 settings 的字段名带 recycle 前缀（recycleKeepDays / recycleKeepBytes） */
+function applySettings(s?: RecycleSettings): void {
+  if (!s) return
+  if (typeof s.recycleKeepDays === 'number') keepDays.value = s.recycleKeepDays
+  if (typeof s.recycleKeepBytes === 'number') keepGB.value = bytesToGb(s.recycleKeepBytes)
+  if (typeof s.usedBytes === 'number') usedBytes.value = s.usedBytes
+}
+
 onMounted(load)
 
 async function saveSettings(): Promise<void> {
   saving.value = true
   try {
+    // saveRecycleSettings 返回整个 recyclePayload（带 usedBytes），直接回填即可
     const res = await api.saveRecycleSettings(keepDays.value, gbToBytes(keepGB.value))
-    if (res.settings) {
-      keepDays.value = res.settings.keepDays ?? keepDays.value
-      keepGB.value = bytesToGb(res.settings.keepBytes ?? 0)
-      usedBytes.value = res.settings.usedBytes ?? usedBytes.value
-    }
+    applySettings(res.settings)
     ok('保留策略已保存')
+    await load()
     await refreshOverview()
   } catch (e) {
     fail(toMessage(e))

@@ -1,7 +1,7 @@
-// 与 docs/ADMIN_API.md 一一对应的接口形状。字段名/路径以契约为准，不改。
+// 与 docs/API-V2.md 一一对应的接口形状。字段名/路径以契约为准，不改。
 
 export type ModType = 'both' | 'server' | 'client'
-/** mtime / uploadedAt / savedAt 等时间戳：契约写作 "ISO" / ".."，兼容 ISO 字符串或秒/毫秒数 */
+/** mtime / uploadedAt / savedAt 等时间戳：兼容 ISO 字符串或秒/毫秒数 */
 export type TimeLike = number | string | null | undefined
 
 export interface ModItem {
@@ -17,14 +17,36 @@ export interface ModItem {
   hasHistory?: boolean
 }
 
+/** 整合包加载器（后端 PUT /api/pack 的白名单） */
+export type LoaderKind = 'forge' | 'fabric' | 'neoforge' | 'quilt' | 'vanilla' | 'other'
+
+export interface PackInfo {
+  name?: string
+  mcVersion?: string
+  loader?: LoaderKind
+  loaderVersion?: string
+  notes?: string
+}
+
+/** 「套用整合包模板」下拉项（GET /api/pack 的 presets） */
+export interface PackPreset {
+  id: string
+  name: string
+  description: string
+}
+
 export interface Overview {
   version: number
   mods: number
   configFiles: number
   repoBytes: number
+  repoFiles?: number
+  pack?: PackInfo | null
   lastSubmit?: { at?: TimeLike; profile?: string } | null
   recycle?: { count?: number; bytes?: number } | null
-  instance?: { running?: boolean } | null
+  instance?: { running?: boolean; configured?: boolean } | null
+  clients?: number
+  agent?: AgentLatest | null
 }
 
 export interface SessionResp {
@@ -62,6 +84,8 @@ export interface ConfigTreeEntry {
   strategyInherited?: boolean
   linePrefix?: string
   keyStyle?: KeyStyle
+  /** 后端给的提示：这一条能不能设策略（最终由 overridableDirs 决定，见 Config.vue） */
+  canSetStrategy?: boolean
 }
 
 export type StrategyMode = 'shared' | 'union' | 'line-union'
@@ -109,10 +133,13 @@ export interface RecycleItem {
   note?: string
 }
 
+/** GET /api/recycle 的 settings 是 store.settings() + usedBytes（字段名带 recycle 前缀） */
 export interface RecycleSettings {
-  keepDays: number
-  keepBytes: number
+  recycleKeepDays: number
+  recycleKeepBytes: number
   usedBytes?: number
+  historyKeepDays?: number
+  historyKeepBytes?: number
 }
 
 export interface HistoryItem {
@@ -125,21 +152,128 @@ export interface HistoryItem {
   note?: string
 }
 
-export interface SyncPreview {
-  target?: { modsDir?: string; configDir?: string } | null
+// ---- 目录规则（可配置性核心）：GET/PUT /api/dirs/rules ----
+
+export type RuleTier = 'authoritative' | 'union'
+export type RuleOwner = 'both' | 'client' | 'server'
+export type RuleMode = 'mirror' | 'union' | 'line-union'
+
+export interface DirRule {
+  path: string
+  tier: RuleTier
+  owner: RuleOwner
+  mode: RuleMode
+  perAccount?: boolean
+  linePrefix?: string
+  keyStyle?: KeyStyle
+  exclude?: string[]
+  localPath?: string
+  /** 后端会保留的三个额外开关（契约里没有，但会存） */
+  syncAdds?: boolean
+  syncRemoves?: boolean
+  topLevelOnly?: boolean
+}
+
+export interface RulesState {
+  /** 生效规则（已叠加「每人一份 / 按项合并」策略） */
+  rules: DirRule[]
+  /** config.json 里写的原始规则 */
+  fromConfig: DirRule[]
+  /** 是否被面板覆盖过（true = 用面板存的规则，false = 直接用 config.json） */
+  overridden: boolean
+  presets: PackPreset[]
+}
+
+export interface RulesCheck {
+  ok: boolean
+  errors: string[]
+  warnings: string[]
+  /** 后端规范化后的规则（path 归一化、字段收敛） */
+  rules?: DirRule[]
+}
+
+export interface RulesSaveResult {
+  ok: boolean
+  rules: DirRule[]
+  warnings: string[]
+  overridden: boolean
+}
+
+export interface PresetApplyResult {
+  ok: boolean
+  preset: PackPreset
+  rules: DirRule[]
+  pack: PackInfo
+}
+
+// ---- 系统信息 ----
+
+export interface SystemInfo {
+  serverVersion: string
+  protocol: number
+  node: string
+  platform: string
+  repoRoot: string
+  dataDir: string
+  pack?: PackInfo | null
+  dirsCount: number
+  adminEnabled: boolean
+  instanceConfigured?: boolean
+  panelConfigured?: boolean
+  version?: number
+}
+
+// ---- 同步到服务端实例：GET /api/sync/preview / POST /api/sync/apply ----
+
+/** 一条目录规则在服务端实例上的差异 */
+export interface DirDiff {
+  /** 仓库里的目录（或单文件）相对路径 */
+  path: string
+  /** 实例上的目标绝对路径 */
+  target: string
+  /** 是否真的会同步（false = 只报告不动作） */
+  synced: boolean
   adds: string[]
   updates: string[]
   removes: string[]
   unchanged: number
-  configSkippedAdds?: string[]
-  configSkippedRemoves?: string[]
+  /** 不推的：实例上没有对应位置 */
+  skippedAdds: number
+  /** 不删的：实例上独有的文件 */
+  skippedRemoves: number
+  note?: string
+}
+
+export interface SyncPreview {
+  /** false = 没配置服务端实例路径，此时 dirs 为空，不能显示成 0 差异 */
+  configured: boolean
+  /** 服务端实例根目录（未配置时为空串） */
+  instanceRoot: string
+  dirs: DirDiff[]
+  totals: { adds: number; updates: number; removes: number; unchanged: number }
+}
+
+export interface SyncApplyResult {
+  ok: boolean
+  added: number
+  updated: number
+  removed: number
+  /** 失败项（相对路径 + 原因），ok=false 时要列出来 */
+  failed: Array<{ path: string; error: string }>
+  rolledBack?: boolean
+  message?: string
+  version?: number
 }
 
 export interface InstanceStatus {
   running: boolean
-  instance: string
-  mcVersion: string
+  configured?: boolean
+  panelConfigured?: boolean
+  instanceRoot?: string
+  raw?: unknown
 }
+
+// ---- Agent 包与分发 ----
 
 export interface AgentLatest {
   version: string
@@ -153,6 +287,10 @@ export interface AgentClient {
   profile?: string
   agentVersion?: string
   lastSeen?: TimeLike
+  /** 与最新发布版本不一致 */
+  outdated?: boolean
+  platform?: string
+  packName?: string
 }
 
 export interface AgentInfo {

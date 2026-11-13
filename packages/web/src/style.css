@@ -135,3 +135,32 @@ ul.plain li { padding: 4px 0; border-bottom: 1px dashed #eef1f4; }
 .upload-row { display: flex; align-items: flex-end; gap: 12px; padding: 12px 14px 6px; flex-wrap: wrap; }
 .upload-row .field { margin-bottom: 0; }
 .empty-box { padding: 18px 14px; color: #9ca3af; font-size: 13px; }
+
+/* —— 整合包信息卡（总览页顶部） —— */
+.packcard { display: flex; align-items: center; gap: 10px; padding: 11px 14px; flex-wrap: wrap; }
+.packcard .desc { max-width: 520px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* —— Agent 页：安装命令 / 预启动脚本 —— */
+.script-box {
+  max-height: 340px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #e3e7eb;
+  border-radius: 6px;
+  background: #fbfcfd;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* —— 首页引导横幅 —— */
+.banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* —— 同步规则页：exclude 用 tag 编辑 —— */
+.glob-cell { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.glob-cell .el-tag { margin: 0; }
+.glob-input { width: 110px; }
+.glob-input .el-input__wrapper { padding: 0 6px; }
+

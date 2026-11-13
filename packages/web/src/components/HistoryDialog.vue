@@ -25,7 +25,9 @@
           <td>{{ it.savedBy || '—' }}</td>
           <td class="desc">{{ it.note || '—' }}</td>
           <td class="right">
-            <a class="btn" :href="api.historyContentUrl(it.id)" target="_blank" rel="noopener">查看</a>
+            <button class="btn sm" :disabled="downloadingId === it.id" @click="download(it)">
+              {{ downloadingId === it.id ? '取回中…' : '查看' }}
+            </button>
             <button class="btn sm primary" @click="restore(it)">还原</button>
           </td>
         </tr>
@@ -42,8 +44,8 @@
 
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { api } from '../api'
-import { fmtBytes, fmtTime } from '../format'
+import { api, saveBlob } from '../api'
+import { basename, fmtBytes, fmtTime } from '../format'
 import { fail, ok, toMessage } from '../ui'
 import type { HistoryItem } from '../types'
 
@@ -52,6 +54,7 @@ const emit = defineEmits<{ 'update:visible': [value: boolean]; restored: [] }>()
 
 const items = ref<HistoryItem[]>([])
 const loading = ref(false)
+const downloadingId = ref('')
 
 watch(
   () => [props.visible, props.path] as const,
@@ -70,6 +73,20 @@ watch(
   },
   { immediate: true },
 )
+
+async function download(it: HistoryItem): Promise<void> {
+  if (downloadingId.value) return
+  downloadingId.value = it.id
+  try {
+    const blob = await api.historyContent(it.id)
+    const name = basename(it.path || props.path) || 'file'
+    saveBlob(blob, `v${it.version}-${name}`)
+  } catch (e) {
+    fail(toMessage(e))
+  } finally {
+    downloadingId.value = ''
+  }
+}
 
 async function restore(it: HistoryItem): Promise<void> {
   try {
