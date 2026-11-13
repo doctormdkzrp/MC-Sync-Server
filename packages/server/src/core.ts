@@ -7,14 +7,20 @@ import { minimatch } from "minimatch";
 import {
   DEFAULT_PROFILE,
   DEFAULT_SNAPSHOT_KEEP,
+  MAX_SUBMIT_UNCOMPRESSED,
   PROFILES_DIR,
   PROTOCOL,
+  SERVER_VERSION,
   ServerConfig,
   DirRule,
+  PackInfo,
   lineUnionRepoPath,
   normPosix,
+  normalizeRel,
   resolveToken,
   resolveWithin,
+  stripBom,
+  validateRel,
 } from "./config.js";
 
 export interface ManifestFile {
@@ -36,6 +42,10 @@ export interface Manifest {
   generated: string;
   dirs: Array<Record<string, unknown>>;
   files: ManifestFile[];
+  /** v0.4：整合包元信息，纯展示用，agent 忽略也不影响。 */
+  pack?: PackInfo;
+  /** v0.4：服务端版本，便于 agent 判断是否该自更新。 */
+  serverVersion?: string;
 }
 
 interface UnionRule {
@@ -81,7 +91,7 @@ function isExcluded(relPosix: string, patterns: string[] | undefined): boolean {
 
 /**
  * 取按键行的键名；不是按键行返回 null。
- * - style=prefix（现状，Minecraft options.txt）：行以 prefix 开头，键名 = 第一个 `:` 或 `=` 之前那段。
+ * - style=prefix（Minecraft options.txt）：行以 prefix 开头，键名 = 第一个 `:` 或 `=` 之前那段。
  * - style=option（Forge 的 `B:名=值`）：行以 prefix 开头，键名 = 第一个 `=` 之前那段（没有 `=` 才退回 `:` 之前）。
  *   prefix 为空表示不限制行首。
  */
@@ -103,10 +113,36 @@ function keyOf(line: string, prefix: string, style: "prefix" | "option" = "prefi
   return t.slice(0, cut);
 }
 
+/** 原子写文件：先写 tmp 再 rename，避免 `v5` 覆盖到一半被 `/f/` 读到半截。 */
+export function atomicWriteFile(p: string, data: Buffer | string): void {
+  const parent = path.dirname(path.resolve(p));
+  if (parent) fs.mkdirSync(parent, { recursive: true });
+  const tmp = `${p}.tmp-${process.pid}-${crypto.randomBytes(3).toString("hex")}`;
+  const fd = fs.openSync(tmp, "w");
+  try {
+    fs.writeSync(fd, typeof data === "string" ? Buffer.from(data, "utf-8") : data);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.renameSync(tmp, p);
+  } catch (e) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {}
+    throw e;
+  }
+}
+
+function atomicWriteJson(p: string, obj: unknown): void {
+  atomicWriteFile(p, JSON.stringify(obj, null, 2));
+}
+
 export class SyncCore {
   readonly cfg: ServerConfig;
   readonly repoRoot: string;
-  /** 生效的目录规则（= config.json 的 dirs ∪ 管理台里设的「每人一份/按项合并」策略）。 */
+  /** 生效的目录规则（= config.json 的 dirs，或管理台覆盖后的整套规则）。 */
   dirs: DirRule[];
   readonly stateFile: string;
   readonly snapshotDir: string;
@@ -117,17 +153,18 @@ export class SyncCore {
   private manifests = new Map<string, Manifest>();
   private manifestPaths = new Map<string, Set<string>>();
   private allPaths = new Set<string>();
+  private pack: PackInfo = {};
 
   constructor(cfg: ServerConfig) {
     this.cfg = cfg;
     this.repoRoot = path.resolve(cfg.repo_root);
     this.dirs = cfg.dirs ?? [];
     this.stateFile = cfg.state_file ?? path.join(this.repoRoot, "state.json");
-    this.snapshotDir =
-      cfg.snapshot_dir ?? path.join(path.dirname(this.repoRoot), "snapshots");
+    this.snapshotDir = cfg.snapshot_dir ?? path.join(path.dirname(this.repoRoot), "snapshots");
     const keep = Number(cfg.snapshot_keep ?? DEFAULT_SNAPSHOT_KEEP);
-    this.snapshotKeep = Number.isFinite(keep) ? keep : DEFAULT_SNAPSHOT_KEEP;
+    this.snapshotKeep = Number.isFinite(keep) ? Math.max(1, keep) : DEFAULT_SNAPSHOT_KEEP;
     this.token = resolveToken(cfg);
+    this.pack = cfg.pack ?? {};
 
     fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
     fs.mkdirSync(this.snapshotDir, { recursive: true });
@@ -135,18 +172,55 @@ export class SyncCore {
   }
 
   // ---- 状态 / 发号 ----
+  /**
+   * 读版本号。state.json 丢了 / 坏了不能直接回到 1——
+   * 那会让 pruneSnapshots 把「刚写的新快照」当成最老的一份删掉（审计里实测过的数据丢失）。
+   * 所以兜底顺序：state.json → 快照文件名里的最大版本号 → 1。
+   */
   private loadVersion(): number {
+    let fromState = 0;
     try {
-      const state = JSON.parse(fs.readFileSync(this.stateFile, "utf-8"));
-      const v = Number(state.version ?? 1);
-      return v >= 1 ? v : 1;
+      const raw = stripBom(fs.readFileSync(this.stateFile, "utf-8"));
+      const state = JSON.parse(raw);
+      const v = Number(state?.version ?? 0);
+      if (Number.isFinite(v) && v >= 1) fromState = Math.floor(v);
     } catch {
-      return 1;
+      /* 落到快照兜底 */
     }
+    let fromSnapshots = 0;
+    try {
+      for (const name of fs.readdirSync(this.snapshotDir)) {
+        const m = name.match(/^v(\d+)-.*\.tar\.gz$/);
+        if (!m) continue;
+        const v = Number(m[1]);
+        if (Number.isFinite(v) && v > fromSnapshots) fromSnapshots = Math.floor(v);
+      }
+    } catch {
+      /* 快照目录都没有就只能是 1 */
+    }
+    const version = Math.max(1, fromState, fromSnapshots);
+    if (fromState < fromSnapshots) {
+      // state 落后于快照：直接把 state 抬到快照水位，避免下次再回落
+      const warn = `[state] state.json 版本 ${fromState || "缺失"} 落后于快照 ${fromSnapshots}，已抬升`;
+      console.warn(warn);
+      atomicWriteJson(this.stateFile, { version, generated: utcNowStr(), repaired: true });
+    }
+    return version;
   }
 
   private writeState(): void {
     atomicWriteJson(this.stateFile, { version: this.version, generated: utcNowStr() });
+  }
+
+  // ---- 整合包元信息（v0.4）----
+  packInfo(): PackInfo {
+    return { ...this.pack };
+  }
+
+  setPackInfo(pack: PackInfo): PackInfo {
+    this.pack = { ...pack };
+    this.invalidateManifest();
+    return this.packInfo();
   }
 
   // ---- 规则 -> 仓库路径 ----
@@ -157,7 +231,7 @@ export class SyncCore {
     return `${PROFILES_DIR}/${profile}/${relDir}`;
   }
 
-  /** 管理台改了「统一/各人各样」策略后换一套规则：清单缓存作废，下次请求重建。 */
+  /** 管理台改了同步规则后换一套规则：清单缓存作废，下次请求重建。 */
   setDirs(dirs: DirRule[]): void {
     this.dirs = dirs ?? [];
     this.invalidateManifest();
@@ -196,6 +270,7 @@ export class SyncCore {
     return this.manifestPaths.get(profile) ?? new Set();
   }
 
+  /** 所有档案的并集：`/f/` 的兜底白名单。指定 profile 时请用 manifestPathSet。 */
   anyManifestPaths(): Set<string> {
     if (this.manifests.size === 0) this.getManifest(DEFAULT_PROFILE);
     return new Set(this.allPaths);
@@ -278,14 +353,17 @@ export class SyncCore {
     }
 
     filesOut.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-    return {
+    const manifest: Manifest = {
       protocol: PROTOCOL,
       version: this.version,
       profile,
       generated: utcNowStr(),
       dirs: dirsOut,
       files: filesOut,
+      serverVersion: SERVER_VERSION,
     };
+    if (this.pack && Object.keys(this.pack).length) manifest.pack = { ...this.pack };
+    return manifest;
   }
 
   private fileEntry(
@@ -312,18 +390,11 @@ export class SyncCore {
   }
 
   // ---- 上交 ----
-  private static validateRel(rel: string): string | null {
-    if (!rel || rel.includes("\0")) return "invalid-path";
-    if (rel.startsWith("/") || rel.startsWith("\\")) return "absolute-path";
-    const drive = rel.match(/^[A-Za-z]:/);
-    if (drive) return "absolute-path";
-    const parts = rel.replace(/\\/g, "/").split("/").filter((p) => p !== "" && p !== ".");
-    if (parts.some((p) => p === "..")) return "parent-traversal";
-    return null;
-  }
-
-  private mapSubmitMember(rel: string, profile: string): { kind: string; dest: string | null; entry: DirRule | null } {
-    const norm = normPosix(rel);
+  private mapSubmitMember(
+    rel: string,
+    profile: string
+  ): { kind: string; dest: string | null; entry: DirRule | null } {
+    const norm = normalizeRel(rel);
     for (const { entry, relDir, repoRel } of this.unionRules(profile)) {
       if ((entry.mode ?? "").toLowerCase() === "line-union") {
         if (norm === relDir) return { kind: "keyline", dest: repoRel, entry };
@@ -338,6 +409,10 @@ export class SyncCore {
     return { kind: "not-union-tier", dest: null, entry: null };
   }
 
+  /**
+   * 把上交的键行合并进服务端那份。
+   * 返回 changed=false 表示合并后内容与原来完全一样（那就不该消耗版本号）。
+   */
   private static mergeKeyLines(
     existingPath: string,
     payload: Buffer,
@@ -346,9 +421,11 @@ export class SyncCore {
   ): { lines: number; changed: boolean } {
     const order: string[] = [];
     const current = new Map<string, string>();
+    let before = "";
     if (fs.existsSync(existingPath)) {
       try {
-        for (const raw of fs.readFileSync(existingPath, "utf-8").split(/\r?\n/)) {
+        before = stripBom(fs.readFileSync(existingPath, "utf-8"));
+        for (const raw of before.split(/\r?\n/)) {
           const line = raw.replace(/\r$/, "");
           const key = keyOf(line, prefix, style);
           if (key === null) continue;
@@ -368,11 +445,8 @@ export class SyncCore {
     }
     if (order.length === 0) return { lines: 0, changed: false };
     const text = order.map((k) => current.get(k)!).join("\n") + "\n";
-    const parent = path.dirname(existingPath);
-    fs.mkdirSync(parent, { recursive: true });
-    const tmp = `${existingPath}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, text, { encoding: "utf-8" });
-    fs.renameSync(tmp, existingPath);
+    if (text === before) return { lines: order.length, changed: false };
+    atomicWriteFile(existingPath, text);
     return { lines: order.length, changed: true };
   }
 
@@ -385,7 +459,7 @@ export class SyncCore {
     for (const m of members) {
       if (m.isDir) continue;
       const rel = m.name.replace(/\\/g, "/");
-      const reason = SyncCore.validateRel(rel);
+      const reason = validateRel(normalizeRel(rel));
       if (reason !== null) {
         rejected.push({ path: m.name, reason });
         continue;
@@ -416,22 +490,31 @@ export class SyncCore {
         else accepted.push(rel);
         continue;
       }
-      const parent = path.dirname(target);
-      if (parent) fs.mkdirSync(parent, { recursive: true });
-      fs.writeFileSync(target, m.buffer);
+      atomicWriteFile(target, m.buffer);
       accepted.push(rel);
     }
 
-    // 发号 +1，落快照 + 新清单 + state
+    // 一条都没收下就不发号、不写快照：空提交不该消耗版本号与磁盘。
+    if (accepted.length === 0) {
+      return {
+        ok: true,
+        version: this.version,
+        profile,
+        accepted,
+        rejected,
+        keyLines,
+      };
+    }
+
     this.version += 1;
-    const stamp = new Date().toISOString().replace(/[-:.]/g, "").replace("T", "T").slice(0, 15) + "Z";
+    const stamp = new Date().toISOString().replace(/[-:.]/g, "").slice(0, 15) + "Z";
     const base = `v${this.version}-${stamp}`;
     const snapshotPath = path.join(this.snapshotDir, `${base}.tar.gz`);
 
     this.invalidateManifest();
     const newManifest = this.getManifest(profile);
 
-    fs.writeFileSync(snapshotPath, body);
+    atomicWriteFile(snapshotPath, body);
     atomicWriteJson(path.join(this.snapshotDir, `${base}.manifest.json`), newManifest);
     this.writeState();
     this.pruneSnapshots();
@@ -446,8 +529,13 @@ export class SyncCore {
     };
   }
 
+  /**
+   * 清快照。两条铁律：
+   *  - 永远保留最新的一份（哪怕 keep=1），否则刚写的快照会被自己删掉；
+   *  - 按版本号降序保留，文件名里的版本号可能因为 state.json 重建而重复。
+   */
   private pruneSnapshots(): void {
-    if (this.snapshotKeep < 0) return;
+    const keep = Math.max(1, this.snapshotKeep);
     const snapshots = fs
       .readdirSync(this.snapshotDir)
       .filter((n) => /^v\d+-.*\.tar\.gz$/.test(n))
@@ -455,9 +543,9 @@ export class SyncCore {
         const m = n.match(/^v(\d+)-/);
         return { name: n, version: m ? Number(m[1]) : 0 };
       })
-      .sort((a, b) => a.version - b.version || (a.name < b.name ? -1 : 1));
-    const excess = snapshots.length - Math.max(0, this.snapshotKeep);
-    for (const s of snapshots.slice(0, Math.max(0, excess))) {
+      // 新的在前
+      .sort((a, b) => b.version - a.version || (a.name < b.name ? 1 : -1));
+    for (const s of snapshots.slice(keep)) {
       const p = path.join(this.snapshotDir, s.name);
       try {
         fs.rmSync(p);
@@ -470,20 +558,6 @@ export class SyncCore {
       }
     }
   }
-}
-
-function atomicWriteJson(p: string, obj: unknown): void {
-  const parent = path.dirname(path.resolve(p));
-  if (parent) fs.mkdirSync(parent, { recursive: true });
-  const tmp = `${p}.tmp-${process.pid}`;
-  const fd = fs.openSync(tmp, "w");
-  try {
-    fs.writeSync(fd, JSON.stringify(obj, null, 2));
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmp, p);
 }
 
 /** 递归列出目录下所有文件的相对路径（POSIX，跳过隐藏目录与隐藏文件）。 */
@@ -519,13 +593,25 @@ interface TarMember {
 /**
  * 同步解析 tar.gz（body 已在内存里），只依赖 zlib + 手工 ustar 头解析。
  * 兼容 Java 端 TarGzWriter 的输出（ustar、typeflag '0'、长名走 prefix+name 拆分）。
+ *
+ * 安全要点：
+ *  - gunzipSync 必须带 maxOutputLength，否则 200 MB 全零压成 200 KB，一个请求就能把内存打满；
+ *  - 头部 size 字段解析失败或越界一律当损坏处理，不能让后续块错位；
+ *  - 不校验 checksum 也无所谓（我们只读 data 段，不当可执行内容），但越界必须拒。
  */
-function readTarGzSync(body: Buffer): TarMember[] {
+function readTarGzSync(body: Buffer, limit: number = MAX_SUBMIT_UNCOMPRESSED): TarMember[] {
   let tarBytes: Buffer;
   try {
-    tarBytes = zlib.gunzipSync(body);
+    tarBytes = zlib.gunzipSync(body, { maxOutputLength: limit });
   } catch (e: any) {
-    throw new Error("无法解析 tar.gz：" + (e?.message ?? String(e)));
+    if (e?.code === "ERR_BUFFER_TOO_LARGE" || e?.code === "ERR_OUT_OF_RANGE") {
+      throw Object.assign(new Error("submit 解压后过大，已拒绝"), {
+        code: "payload-too-large",
+      });
+    }
+    throw Object.assign(new Error("无法解析 tar.gz：" + (e?.message ?? String(e))), {
+      code: "bad-archive",
+    });
   }
   const members: TarMember[] = [];
   const cstr = (b: Buffer): string => {
@@ -539,9 +625,16 @@ function readTarGzSync(body: Buffer): TarMember[] {
     const name = cstr(header.subarray(0, 100));
     const prefix = cstr(header.subarray(345, 500));
     const fullName = prefix ? `${prefix}/${name}` : name;
-    const size = parseInt(cstr(header.subarray(124, 136)).trim() || "0", 8) || 0;
+    const sizeRaw = cstr(header.subarray(124, 136)).trim();
+    const size = sizeRaw ? parseInt(sizeRaw, 8) : 0;
+    if (!Number.isFinite(size) || size < 0) {
+      throw Object.assign(new Error(`tar 头 size 字段非法：${sizeRaw}`), { code: "bad-archive" });
+    }
     const type = header[156];
     const dataStart = offset + BLOCK;
+    if (dataStart + size > tarBytes.length) {
+      throw Object.assign(new Error(`tar 成员越界：${fullName}`), { code: "bad-archive" });
+    }
     const dataLen = Math.ceil(size / BLOCK) * BLOCK;
 
     const metaOnly = type === 0x4c || type === 0x78 || type === 0x67; // 'L' / 'x' / 'g'
@@ -562,3 +655,5 @@ function readTarGzSync(body: Buffer): TarMember[] {
   }
   return members;
 }
+
+export { keyOf, atomicWriteJson };
