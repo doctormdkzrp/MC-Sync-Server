@@ -1,0 +1,15 @@
+# 本目录在部署时会产生配置、口令与运行数据，一律不进版本库。
+# 只保留示例文件：config.example.json / config.bare.example.json / .env.example
+
+# docker compose 的运行时数据目录
+/config/
+/data/
+/mcs-instance/
+
+# scripts/dev.sh 与 dev.ps1 生成的临时开发配置（进程退出即删，这里兜底）
+/.dev-tmp/
+
+# 真实配置与口令（示例文件用 .example 后缀，不受影响）
+config.json
+*.token
+.env

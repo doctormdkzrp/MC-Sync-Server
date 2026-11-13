@@ -1,10 +1,26 @@
 {
-  "repo_root": "/srv/mc-sync/repo",
-  "state_file": "/var/lib/mc-sync/state.json",
-  "snapshot_dir": "/var/lib/mc-sync/snapshots",
+  "_comment": "容器内配置示例（Docker / docker compose 用）。所有路径都是【容器内】路径，与 deploy/docker-compose.yml 的挂载点一一对应：/config /data /repo /mcs-instance。JSON 不支持注释，凡以 _comment_ 开头的键都是纯说明，服务端会忽略。实际部署时复制为 deploy/config/config.json 再改。",
+
+  "repo_root": "/repo",
+  "state_file": "/data/state.json",
+  "snapshot_dir": "/data/snapshots",
   "snapshot_keep": 20,
+
   "listen": { "host": "0.0.0.0", "port": 38080 },
-  "submit_token_file": "/etc/mc-sync/submit.token",
+
+  "_comment_token": "submit_token_file 指向只读挂载的 /config/submit.token，由安装脚本生成；也可以改用 submit_token 直接内联（不推荐，容易泄进版本库）。",
+  "submit_token": "",
+  "submit_token_file": "/config/submit.token",
+  "log_file": "",
+
+  "pack": {
+    "name": "GTNH 2.9.0",
+    "mcVersion": "1.7.10",
+    "loader": "forge",
+    "loaderVersion": "14.23.5.2847",
+    "notes": "GT: New Horizons"
+  },
+
   "dirs": [
     { "path": "mods", "tier": "authoritative", "owner": "both", "mode": "mirror", "exclude": ["**/*.disabled"] },
     { "path": "config", "tier": "authoritative", "owner": "both", "mode": "mirror", "exclude": [] },
@@ -14,21 +30,58 @@
     { "path": "schematics", "tier": "union", "owner": "client", "mode": "union", "exclude": [], "perAccount": true },
     { "path": "options.txt", "tier": "union", "owner": "client", "mode": "line-union", "linePrefix": "key_", "perAccount": true }
   ],
+
   "admin": {
     "enabled": true,
-    "token_file": "/etc/mc-sync/admin.token",
-    "data_dir": "/var/lib/mc-sync/admin",
+    "_comment_token_file": "口令文件挂在只读的 /config 里；首次部署由 scripts/install-server.sh 生成随机口令写进去。token 与 token_file 都留空时，服务端应「首次启动随机生成并写到 data_dir/admin/admin.token 后打印到控制台」。",
+    "token": "",
+    "token_file": "/config/admin.token",
+    "data_dir": "/data/admin",
     "config_dirs": ["config"],
-    "web_dist": "",
-    "client_only_mods": []
+
+    "_comment_web_dist": "显式写成容器内落点 /app/web（镜像里前端就装在这儿）。请不要写成空串：当前服务端代码用 ?? 判断，空串不会回退到默认推导，会让整站 404；契约要求把空串当未设置，该修复由服务端代码负责。",
+    "web_dist": "/app/web",
+
+    "_comment_client_only_mods": "纯客户端 mod 名单：命中即默认 type=client，不参与「同步到服务端」。注意当前实现是对文件名做【整名精确匹配】（store.ts 的 resolveType 用 Set.has），所以只写 'angelica' 这种关键词不会命中 'Angelica-2.10.4.jar'——需要服务端改成前缀/归一化匹配（去掉版本号与 .jar 后比较）才会真正生效。名单按名字排序，含 GTNH 常见纯客户端 mod。",
+    "client_only_mods": [
+      "angelica",
+      "archaicfix",
+      "betterfps",
+      "betterloadingscreen",
+      "controlling",
+      "dynamiclights",
+      "euphoriapatcher",
+      "fpsreducer",
+      "gibblestacksize",
+      "inventorytweaks",
+      "itemphysic",
+      "journeymap",
+      "lwjgl3ify",
+      "mousetweaks",
+      "nech",
+      "notfine",
+      "optifine",
+      "schematica",
+      "shadersmod",
+      "tcnodetracker",
+      "unilib",
+      "xaero"
+    ],
+
+    "login_max_attempts": 10,
+    "login_window_seconds": 300,
+    "session_days": 30,
+    "trust_proxy": false
   },
+
   "mcs": {
-    "baseUrl": "http://127.0.0.1",
+    "_comment": "MCSManager 实例：容器里实例目录挂在 /mcs-instance，所以这里写容器内路径。instanceModsDir/instanceConfigDir 留空则「同步到服务端」按钮只报差异不动手。",
+    "baseUrl": "http://mcsmanager:23333",
     "apiKey": "",
     "daemonId": "",
     "instanceUuid": "",
-    "instanceModsDir": "",
-    "instanceConfigDir": "",
-    "keepFiles": []
+    "instanceModsDir": "/mcs-instance/mods",
+    "instanceConfigDir": "/mcs-instance/config",
+    "keepFiles": ["forge-1.7.10-10.13.4.1614-1.7.10-universal.jar"]
   }
 }

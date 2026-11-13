@@ -1,17 +1,67 @@
+# MC-Sync-Server 容器编排
+#
+# 用法：
+#   cd deploy
+#   cp .env.example .env        # 按需改 MCS_INSTANCE_UUID / 端口 / 宿主路径
+#   docker compose up -d --build
+#   docker compose logs -f
+#
+# 四个挂载点与 config.example.json 里的容器内路径严格对应，不要随意改名：
+#   /config      配置 + token 文件（只读）
+#   /data        state / snapshots / admin 数据（读写）
+#   /repo        整合包文件柜（读写，服务端要能回写 accepted 的文件）
+#   /mcs-instance MCSManager 实例目录（读写，"同步到服务端" 用）
+
 services:
   mc-sync-server:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: mc-sync-server:latest
+    image: mc-sync-server:${MCSYNC_TAG:-latest}
     container_name: mc-sync-server
     restart: unless-stopped
+    # 端口只绑宿主回环，前面用 Nginx / Caddy 反代再暴露到公网；
+    # 需要局域网直连时把 127.0.0.1 改成 0.0.0.0 或指定网卡地址。
     ports:
-      - "38080:38080"
-    volumes:
-      - /etc/mc-sync:/config:ro          # config.json + submit.token + admin.token
-      - /var/lib/mc-sync:/data           # state.json / snapshots / admin（回收站·历史）
-      - /srv/mc-sync/repo:/repo          # 权威库（文件柜）
-      - /opt/mcsmanager/daemon/data/InstanceData/${MCS_INSTANCE_UUID}:/mcs-instance
+      - "${MCSYNC_BIND_ADDR:-127.0.0.1}:${MCSYNC_PORT:-38080}:38080"
     environment:
-      - TZ=Asia/Shanghai
+      TZ: ${TZ:-Asia/Shanghai}
+      # config.ts:applyEnvOverrides 已实现的覆盖入口（契约 §6）。
+      # 注意 MCSYNC_DATA_DIR 若设置会顶掉 config.json 里的 admin.data_dir，
+      # 这里故意不设，让配置文件的 /data/admin 生效。
+      MCSYNC_CONFIG: /config/config.json
+      MCSYNC_HOST: 0.0.0.0
+      MCSYNC_PORT: "38080"
+      MCSYNC_REPO_ROOT: /repo
+      NODE_ENV: production
+    volumes:
+      - ${MCSYNC_CONFIG_DIR:-./config}:/config:ro
+      - ${MCSYNC_DATA_DIR:-./data}:/data
+      - ${MCSYNC_REPO_DIR:?请先在 deploy/.env 里设置 MCSYNC_REPO_DIR（宿主整合包文件柜绝对路径）}:/repo
+      # MCSManager 实例目录：写完整宿主绝对路径，例如
+      #   /opt/mcsmanager/daemon/data/InstanceData/<实例UUID>
+      # 留空则退化到 ./mcs-instance 本地空目录（起得来，但"同步到服务端"没有目标），
+      # 千万不要写成 InstanceData 根目录——那会把其它所有实例一起暴露给容器。
+      - ${MCS_INSTANCE_HOST_DIR:-./mcs-instance}:/mcs-instance
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:38080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # 容器内是 uid 10001 的 mcsync 用户；宿主目录要先 chown 10001:10001，
+    # 否则 /data /repo 会写不进去（安装脚本 install-server.sh 已处理本地目录）。
+    user: "10001:10001"
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

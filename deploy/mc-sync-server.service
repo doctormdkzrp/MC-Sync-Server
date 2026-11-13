@@ -1,21 +1,47 @@
 [Unit]
-Description=mc_sync_server — Minecraft modpack 同步与发布管理台
+Description=MC-Sync-Server (GTNH 整合包同步服务端)
+Documentation=file:///opt/mc-sync/README.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
+
+# 运行用户由 scripts/install-server.sh 创建（systemd 不会自动建用户，
+# 这里写一个不存在的 User= 会直接 status=217/USER 起不来）。
+# 手工部署请先执行： useradd --system --home /var/lib/mc-sync --shell /usr/sbin/nologin mc-sync
 User=mc-sync
 Group=mc-sync
+
 WorkingDirectory=/opt/mc-sync/packages/server
 ExecStart=/usr/bin/node /opt/mc-sync/packages/server/dist/server.js --config /etc/mc-sync/config.json
-Restart=always
-RestartSec=3
-# 让服务能读写权威库与实例目录
-ReadWritePaths=/srv/mc-sync /var/lib/mc-sync /opt/mcsmanager/daemon/data/InstanceData
-NoNewPrivileges=true
-ProtectSystem=full
+
+# 优雅退出：Fastify 收到 SIGTERM 会走 close 钩子
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+# ---- 权限收口 ----
+# 配置目录含 token 文件，只读挂载；数据与文件柜需要写。
+ReadWritePaths=/var/lib/mc-sync /srv/mc-sync/repo
+ReadOnlyPaths=/etc/mc-sync /opt/mc-sync
+ProtectSystem=strict
 ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+# 需要访问本机 MCSManager（127.0.0.1:23333）时保留 AF_INET；
+# 若 MCSM 在其他机器上，保持默认即可，不用开 AF_UNIX。
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=true
+MemoryDenyWriteExecute=false
+
+# 日志走 journald，配置里的 log_file 可留空
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mc-sync-server
 
 [Install]
 WantedBy=multi-user.target
