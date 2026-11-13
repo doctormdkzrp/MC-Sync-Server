@@ -40,12 +40,17 @@ export function zipRead(buffer: Buffer, wantedNames: string[]): Map<string, Buff
 
     if (!want.has(name.toLowerCase())) continue;
     if (compSize === 0xffffffff || localOffset === 0xffffffff) continue; // zip64，跳过
-    // 本地头
+    // 本地头：偏移和长度都得先确认在文件内，否则 readUInt32LE 会抛 ERR_OUT_OF_RANGE
+    // 变成 500（上传一个畸形 jar 就能把接口打挂）。
+    if (localOffset + 30 > buffer.length) continue;
     if (buffer.readUInt32LE(localOffset) !== 0x04034b50) continue;
     const lNameLen = buffer.readUInt16LE(localOffset + 26);
     const lExtraLen = buffer.readUInt16LE(localOffset + 28);
     const dataStart = localOffset + 30 + lNameLen + lExtraLen;
-    const raw = buffer.subarray(dataStart, dataStart + compSize);
+    if (dataStart > buffer.length) continue;
+    const dataEnd = dataStart + compSize;
+    if (dataEnd > buffer.length) continue;
+    const raw = buffer.subarray(dataStart, dataEnd);
     try {
       out.set(name, method === 0 ? Buffer.from(raw) : zlib.inflateRawSync(raw));
     } catch {

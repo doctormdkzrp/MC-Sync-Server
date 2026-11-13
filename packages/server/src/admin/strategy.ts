@@ -36,7 +36,7 @@ function overridableBase(base: DirRule[], rel: string): DirRule | undefined {
     if ((b.tier ?? "").toLowerCase() !== "authoritative") return false;
     if ((b.mode ?? "").toLowerCase() !== "mirror") return false;
     if (b.perAccount) return false;
-    // 必须是它的下层（不能是它本身）
+    // 必须是它的下层（不能是它本身）：整条规则要改，请直接改 config.json / 同步规则页
     return rel.startsWith(`${bp}/`);
   });
 }

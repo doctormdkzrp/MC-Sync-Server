@@ -3,8 +3,19 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
-import { ServerConfig, normPosix, resolveWithin } from "../config.js";
-import { SyncCore } from "../core.js";
+import {
+  DirRule,
+  PackInfo,
+  SERVER_VERSION,
+  ServerConfig,
+  PROTOCOL,
+  PROTOCOL as PROTOCOL_VERSION,
+  normalizeRel,
+  normPosix,
+  resolveWithin,
+  validateRel,
+} from "../config.js";
+import { SyncCore, keyOf } from "../core.js";
 import { AdminStore, ModType } from "./store.js";
 import {
   KeyStyle,
@@ -13,25 +24,36 @@ import {
   StrategyOverride,
   buildEffectiveDirs,
   effectiveStrategy,
+  isOverridablePath,
   seedProfiles,
   validateOverride,
 } from "./strategy.js";
+import { PACK_PRESETS, findPreset } from "./presets.js";
 import { readJarMeta, nameFromFile } from "./jarmeta.js";
 import { McInstance } from "./mcinstance.js";
+import { installScript, prelaunchScript } from "../templates.js";
+import { clientIpOf, requestPathname, safeEqual } from "../netutil.js";
 
 const COOKIE = "mcsync_admin";
 const MAX_UPLOAD = 512 * 1024 * 1024;
 const TEXT_EDIT_MAX = 2 * 1024 * 1024;
 
+/**
+ * 免认证白名单：**精确匹配**。
+ * 用前缀匹配的话 `/api/loginXYZ` 之类也会免认证（v0.3 就是这么漏的）。
+ */
+const PUBLIC_PATHS = new Set([
+  "/api/login",
+  "/api/logout",
+  "/api/session",
+  "/api/agent/version",
+  "/api/agent/latest.jar",
+  "/api/agent/prelaunch",
+  "/api/agent/install",
+]);
+
 function cookieValueFor(token: string): string {
   return crypto.createHmac("sha256", token).update("mcsync-admin-v1").digest("hex");
-}
-
-function safeEqual(a: string, b: string): boolean {
-  const ba = Buffer.from(a);
-  const bb = Buffer.from(b);
-  if (ba.length !== bb.length) return false;
-  return crypto.timingSafeEqual(ba, bb);
 }
 
 function sha256(buf: Buffer): string {
@@ -60,6 +82,31 @@ function listFiles(absDir: string): string[] {
   return out;
 }
 
+/** 登录失败限流：按 IP 记窗口内失败次数，超了就 429。 */
+class LoginLimiter {
+  private hits = new Map<string, { count: number; resetAt: number }>();
+  constructor(private max: number, private windowMs: number) {}
+  blocked(key: string): boolean {
+    const e = this.hits.get(key);
+    if (!e) return false;
+    if (Date.now() > e.resetAt) {
+      this.hits.delete(key);
+      return false;
+    }
+    return e.count >= this.max;
+  }
+  fail(key: string): void {
+    const now = Date.now();
+    const e = this.hits.get(key);
+    if (!e || now > e.resetAt) this.hits.set(key, { count: 1, resetAt: now + this.windowMs });
+    else e.count++;
+    if (this.hits.size > 10000) this.hits.clear();
+  }
+  reset(key: string): void {
+    this.hits.delete(key);
+  }
+}
+
 export interface AdminDeps {
   cfg: ServerConfig;
   core: SyncCore;
@@ -70,21 +117,36 @@ export interface AdminDeps {
 
 export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
   const { cfg, core, store, instance } = deps;
-  const adminToken =
-    cfg.admin?.token_file && fs.existsSync(cfg.admin.token_file)
-      ? fs.readFileSync(cfg.admin.token_file, "utf-8").split(/\r?\n/)[0].trim()
-      : cfg.admin?.token ?? "admin";
-  const expectedCookie = cookieValueFor(adminToken);
-  const configDirs = ((cfg.admin as any)?.config_dirs as string[]) ?? ["config"];
+  // 口令能在运行期改，所以不能像以前那样把 token 拷成一个 const：
+  // 改完口令后旧口令必须立刻失效，登录校验要读最新值。
+  let adminToken = store.token();
+  let expectedCookie = cookieValueFor(adminToken);
+  const configDirs = (cfg.admin?.config_dirs ?? ["config"]).map((d) => normPosix(d)).filter(Boolean);
+  const sessionDays = Math.max(1, Number(cfg.admin?.session_days ?? 30));
+  const limiter = new LoginLimiter(
+    Math.max(1, Number(cfg.admin?.login_max_attempts ?? 10)),
+    Math.max(1, Number(cfg.admin?.login_window_seconds ?? 300)) * 1000
+  );
+
+  /** 生效的目录规则（管理台覆盖优先，其次 config.json）。 */
+  const baseRules = (): DirRule[] => store.dirRules() ?? cfg.dirs ?? [];
+  const effectiveRules = (): DirRule[] => core.dirs;
+
+  const clientIp = (request: FastifyRequest): string =>
+    clientIpOf(cfg.admin?.trust_proxy === true, request.headers["x-forwarded-for"], request.ip || "unknown");
+
+  const authed = (request: FastifyRequest): boolean => {
+    const c = (request as any).cookies?.[COOKIE];
+    return !!c && safeEqual(String(c), expectedCookie);
+  };
 
   app.register(async (scope) => {
     // ---- 认证 ----
     scope.addHook("onRequest", async (request: FastifyRequest, reply: FastifyReply) => {
-      const url = request.raw.url ?? "/";
-      if (!url.startsWith("/api/")) return;
-      if (url.startsWith("/api/login") || url.startsWith("/api/session")) return;
-      const c = (request as any).cookies?.[COOKIE];
-      if (!c || !safeEqual(c, expectedCookie)) {
+      const pathname = requestPathname(request.raw.url);
+      if (!pathname.startsWith("/api/")) return;
+      if (PUBLIC_PATHS.has(pathname)) return;
+      if (!authed(request)) {
         reply.code(401).send({ error: "未登录" });
         return reply;
       }
@@ -92,15 +154,21 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
     });
 
     scope.post("/api/login", async (request, reply) => {
+      const ip = clientIp(request);
+      if (limiter.blocked(ip)) {
+        return reply.code(429).send({ error: "失败次数过多，请稍后再试" });
+      }
       const body = (request.body ?? {}) as { token?: string };
       if (!body.token || !safeEqual(String(body.token), adminToken)) {
+        limiter.fail(ip);
         return reply.code(401).send({ error: "口令不对" });
       }
+      limiter.reset(ip);
       reply.setCookie(COOKIE, expectedCookie, {
         path: "/",
         httpOnly: true,
         sameSite: "lax",
-        maxAge: 60 * 60 * 24 * 30,
+        maxAge: 60 * 60 * 24 * sessionDays,
       });
       return { ok: true };
     });
@@ -110,18 +178,207 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       return { ok: true };
     });
 
-    scope.get("/api/session", async (request) => {
-      const c = (request as any).cookies?.[COOKIE];
-      return { authed: !!c && safeEqual(c, expectedCookie) };
+    scope.get("/api/session", async (request) => ({ authed: authed(request) }));
+
+    // ---- 系统信息 / 整合包 ----
+    scope.get("/api/system", async () => ({
+      serverVersion: SERVER_VERSION,
+      protocol: PROTOCOL_VERSION,
+      node: process.version,
+      platform: process.platform,
+      repoRoot: core.repoRoot,
+      dataDir: store.dataDir,
+      pack: core.packInfo(),
+      dirsCount: effectiveRules().length,
+      adminEnabled: cfg.admin?.enabled !== false,
+      instanceConfigured: instance.configured,
+      panelConfigured: instance.panelConfigured,
+      version: core.version,
+    }));
+
+    scope.get("/api/pack", async () => ({ pack: core.packInfo(), presets: PACK_PRESETS }));
+
+    scope.put("/api/pack", async (request, reply) => {
+      const body = (request.body ?? {}) as PackInfo;
+      if (typeof body !== "object" || Array.isArray(body)) {
+        return reply.code(400).send({ error: "pack 必须是对象" });
+      }
+      const clean: PackInfo = {};
+      if (typeof body.name === "string") clean.name = body.name.slice(0, 120);
+      if (typeof body.mcVersion === "string") clean.mcVersion = body.mcVersion.slice(0, 40);
+      if (typeof body.loaderVersion === "string") clean.loaderVersion = body.loaderVersion.slice(0, 60);
+      if (typeof body.notes === "string") clean.notes = body.notes.slice(0, 2000);
+      if (body.loader !== undefined) {
+        const allowed = ["forge", "fabric", "neoforge", "quilt", "vanilla", "other"];
+        if (!allowed.includes(String(body.loader))) return reply.code(400).send({ error: "loader 取值不合法" });
+        clean.loader = body.loader;
+      }
+      const saved = store.setPackInfo(clean);
+      core.setPackInfo(saved);
+      return { ok: true, pack: saved };
+    });
+
+    // ---- 目录规则（可配置性核心）----
+    interface RuleCheck {
+      errors: string[];
+      warnings: string[];
+    }
+
+    const checkRules = (rules: unknown): RuleCheck & { rules: DirRule[] } => {
+      const errors: string[] = [];
+      const warnings: string[] = [];
+      if (!Array.isArray(rules)) {
+        return { errors: ["rules 必须是数组"], warnings, rules: [] };
+      }
+      const out: DirRule[] = [];
+      const seen = new Set<string>();
+      rules.forEach((raw, i) => {
+        const at = `第 ${i + 1} 条：`;
+        if (!raw || typeof raw !== "object") {
+          errors.push(`${at}必须是对象`);
+          return;
+        }
+        const r = raw as DirRule;
+        const rel = normalizeRel(String(r.path ?? ""));
+        const reason = validateRel(rel);
+        if (!rel) errors.push(`${at}缺 path`);
+        else if (reason !== null) errors.push(`${at}path 不合法（${reason}）`);
+        if (rel && seen.has(rel)) errors.push(`${at}「${rel}」重复了`);
+        if (rel) seen.add(rel);
+
+        const tier = String(r.tier ?? "authoritative").toLowerCase();
+        if (!["authoritative", "union"].includes(tier)) errors.push(`${at}tier 只能是 authoritative 或 union`);
+        const owner = String(r.owner ?? "both").toLowerCase();
+        if (!["both", "client", "server"].includes(owner)) errors.push(`${at}owner 只能是 both / client / server`);
+        const mode = String(r.mode ?? "mirror").toLowerCase();
+        if (!["mirror", "union", "line-union"].includes(mode)) errors.push(`${at}mode 只能是 mirror / union / line-union`);
+        if (mode === "line-union") {
+          const style = String(r.keyStyle ?? "option");
+          if (!["prefix", "option"].includes(style)) errors.push(`${at}keyStyle 只能是 prefix 或 option`);
+          if (style === "prefix" && !String(r.linePrefix ?? "")) {
+            errors.push(`${at}mode=line-union 且 keyStyle=prefix 时必须填 linePrefix（例如 key_）`);
+          }
+        }
+        if (r.exclude !== undefined && !Array.isArray(r.exclude)) errors.push(`${at}exclude 必须是字符串数组`);
+        if ((tier === "union" && owner === "server")) warnings.push(`${at}owner=server 的规则放在 union 层没有意义`);
+        if (tier === "authoritative" && mode !== "mirror") {
+          warnings.push(`${at}authoritative 层通常配 mode=mirror`);
+        }
+        if (rel && !fs.existsSync(path.join(core.repoRoot, ...rel.split("/")))) {
+          warnings.push(`${at}仓库里还没有「${rel}」这个目录（同步时会自动跳过）`);
+        }
+        out.push({
+          path: rel,
+          tier: tier as DirRule["tier"],
+          owner: owner as DirRule["owner"],
+          mode: mode as DirRule["mode"],
+          ...(r.perAccount ? { perAccount: true } : {}),
+          ...(r.linePrefix !== undefined ? { linePrefix: String(r.linePrefix) } : {}),
+          ...(r.keyStyle !== undefined ? { keyStyle: r.keyStyle as KeyStyle } : {}),
+          ...(Array.isArray(r.exclude) ? { exclude: r.exclude.map(String) } : {}),
+          ...(r.syncAdds === false ? { syncAdds: false } : {}),
+          ...(r.syncRemoves === false ? { syncRemoves: false } : {}),
+          ...(r.topLevelOnly === true ? { topLevelOnly: true } : {}),
+        });
+      });
+      // 重叠检查：a 是 b 的祖先（且不是 perAccount 差异）时提示
+      for (let i = 0; i < out.length; i++) {
+        for (let j = 0; j < out.length; j++) {
+          if (i === j) continue;
+          const a = out[i].path;
+          const b = out[j].path;
+          if (b.startsWith(`${a}/`)) {
+            warnings.push(`「${b}」在「${a}」里面，两条规则会同时命中同一批文件`);
+          }
+        }
+      }
+      return { errors, warnings, rules: out };
+    };
+
+    const applyRules = (rules: DirRule[] | null): DirRule[] => {
+      core.setDirs(
+        buildEffectiveDirs({
+          base: rules ?? cfg.dirs ?? [],
+          overrides: store.strategies(),
+          repoRoot: core.repoRoot,
+        })
+      );
+      return core.dirs;
+    };
+
+    scope.get("/api/dirs/rules", async () => ({
+      rules: effectiveRules(),
+      fromConfig: cfg.dirs ?? [],
+      overridden: store.dirRules() !== null,
+      presets: PACK_PRESETS.map((p) => ({ id: p.id, name: p.name, description: p.description })),
+    }));
+
+    scope.post("/api/dirs/rules/validate", async (request) => {
+      const body = (request.body ?? {}) as { rules?: unknown };
+      const r = checkRules(body.rules);
+      return { ok: r.errors.length === 0, errors: r.errors, warnings: r.warnings, rules: r.rules };
+    });
+
+    scope.put("/api/dirs/rules", async (request, reply) => {
+      const body = (request.body ?? {}) as { rules?: unknown };
+      if (body.rules === null) {
+        store.setDirRules(null);
+        const applied = applyRules(null);
+        return { ok: true, rules: applied, warnings: [], overridden: false };
+      }
+      const checked = checkRules(body.rules);
+      if (checked.errors.length) {
+        return reply.code(400).send({ error: "规则有问题", errors: checked.errors, warnings: checked.warnings });
+      }
+      store.setDirRules(checked.rules);
+      const applied = applyRules(checked.rules);
+      return { ok: true, rules: applied, warnings: checked.warnings, overridden: true };
+    });
+
+    scope.post("/api/dirs/rules/reset", async () => {
+      store.setDirRules(null);
+      const applied = applyRules(null);
+      return { ok: true, rules: applied, overridden: false };
+    });
+
+    scope.post("/api/dirs/rules/preset", async (request, reply) => {
+      const body = (request.body ?? {}) as { id?: string; apply?: boolean };
+      const preset = findPreset(String(body.id ?? ""));
+      if (!preset) return reply.code(404).send({ error: "没有这个模板" });
+      store.setPackInfo(preset.pack);
+      core.setPackInfo(preset.pack);
+      if (body.apply !== false) {
+        store.setDirRules(preset.dirs);
+        applyRules(preset.dirs);
+      }
+      return { ok: true, preset: { id: preset.id, name: preset.name }, rules: effectiveRules(), pack: preset.pack };
     });
 
     // ---- 总览 ----
     scope.get("/api/overview", async () => {
       const repoRoot = core.repoRoot;
-      const modsDir = path.join(repoRoot, "mods");
-      const configDir = path.join(repoRoot, "config");
-      const count = (d: string) => listFiles(d).length;
-      const bytes = (d: string) => listFiles(d).reduce((s, r) => s + fs.statSync(path.join(d, ...r.split("/"))).size, 0);
+      const rules = effectiveRules();
+      let totalFiles = 0;
+      let totalBytes = 0;
+      for (const r of rules) {
+        const rel = normPosix(r.path);
+        const abs = path.join(repoRoot, ...rel.split("/"));
+        if (rel === "mods" || rel === "config") {
+          try {
+            const files = listFiles(abs);
+            totalFiles += files.length;
+            for (const f of files) {
+              try {
+                totalBytes += fs.statSync(path.join(abs, ...f.split("/"))).size;
+              } catch {
+                /* 竞态忽略 */
+              }
+            }
+          } catch {
+            /* 目录不存在 */
+          }
+        }
+      }
       let running = false;
       try {
         running = (await instance.status()).running;
@@ -129,19 +386,35 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
         running = false;
       }
       const lastManifest = core.getManifest("default");
+      const settings = store.settings();
       return {
         version: core.version,
-        mods: count(modsDir),
-        configFiles: count(configDir),
-        repoBytes: bytes(modsDir) + bytes(configDir),
+        pack: core.packInfo(),
+        mods: fs.existsSync(path.join(repoRoot, "mods"))
+          ? fs.readdirSync(path.join(repoRoot, "mods"), { withFileTypes: true }).filter((d) => d.isFile()).length
+          : 0,
+        configFiles: listFiles(path.join(repoRoot, "config")).length,
+        repoBytes: totalBytes,
+        repoFiles: totalFiles,
         lastSubmit: { at: lastManifest.generated, profile: lastManifest.profile },
         recycle: { count: store.recycleList().length, bytes: store.recycleUsedBytes() },
-        instance: { running },
+        settings,
+        instance: { running, configured: instance.configured },
+        clients: store.clients().length,
+        agent: store.agentMeta(),
       };
     });
 
     // ---- Mods ----
     const modsDirAbs = () => path.join(core.repoRoot, "mods");
+
+    /** mod 文件名只认 basename：`..%2f..%2fx` 之类的必须被挡在门外。 */
+    const modFileName = (raw: string): string | null => {
+      const name = path.basename(String(raw ?? "").replace(/\\/g, "/"));
+      if (!name || name === "." || name === "..") return null;
+      if (validateRel(name) !== null) return null;
+      return name;
+    };
 
     const buildModItem = (file: string, histCounts: Map<string, number>) => {
       const abs = path.join(modsDirAbs(), file);
@@ -154,7 +427,7 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
         desc: meta.desc ?? "",
         type: store.resolveType(file),
         size: st.size,
-        sha256: "",
+        sha256: st.size <= 32 * 1024 * 1024 ? sha256(fs.readFileSync(abs)) : "",
         mtime: st.mtime.toISOString(),
         uploadedAt: meta.uploadedAt ?? st.mtime.toISOString(),
         hasHistory: (histCounts.get(`mods/${file}`) ?? 0) > 0,
@@ -167,7 +440,7 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       let items = fs.existsSync(modsDirAbs())
         ? fs
             .readdirSync(modsDirAbs(), { withFileTypes: true })
-            .filter((d) => d.isFile())
+            .filter((d) => d.isFile() && !d.name.startsWith(".") && !/\.tmp-\d+-[0-9a-f]+$/i.test(d.name))
             .map((d) => buildModItem(d.name, histCounts))
         : [];
       if (q.q) {
@@ -180,19 +453,21 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
     });
 
     scope.patch("/api/mods/:file", async (request, reply) => {
-      const file = decodeURIComponent((request.params as any).file);
+      const file = modFileName((request.params as any).file);
+      if (!file) return reply.code(400).send({ error: "文件名不合法" });
       if (!fs.existsSync(path.join(modsDirAbs(), file))) return reply.code(404).send({ error: "没有这个 mod" });
       const body = (request.body ?? {}) as { name?: string; desc?: string; type?: ModType };
       const patch: any = {};
-      if (typeof body.name === "string") patch.name = body.name;
-      if (typeof body.desc === "string") patch.desc = body.desc;
+      if (typeof body.name === "string") patch.name = body.name.slice(0, 200);
+      if (typeof body.desc === "string") patch.desc = body.desc.slice(0, 1000);
       if (body.type && ["both", "server", "client"].includes(body.type)) patch.type = body.type;
       store.setModMeta(file, patch);
       return { item: buildModItem(file, store.historyCountMap()) };
     });
 
     scope.delete("/api/mods/:file", async (request, reply) => {
-      const file = decodeURIComponent((request.params as any).file);
+      const file = modFileName((request.params as any).file);
+      if (!file) return reply.code(400).send({ error: "文件名不合法" });
       const item = store.deleteRepoFile(`mods/${file}`, "mod", "管理台删除", "admin");
       if (!item) return reply.code(404).send({ error: "没有这个 mod" });
       store.deleteModMeta(file);
@@ -215,9 +490,10 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       }
       if (!fileBuf || !fileName) return reply.code(400).send({ error: "没收到文件" });
       const safeName = path.basename(fileName.replace(/\\/g, "/"));
+      if (!safeName || validateRel(safeName) !== null) return reply.code(400).send({ error: "文件名不合法" });
       if (!safeName.toLowerCase().endsWith(".jar")) return reply.code(400).send({ error: "mods 只收 .jar" });
 
-      const detected = safeName.toLowerCase().endsWith(".jar") ? readJarMeta(fileBuf) : {};
+      const detected = readJarMeta(fileBuf);
       store.writeRepoFile(`mods/${safeName}`, fileBuf, "上传覆盖前留档", "admin");
       const type = (fields.type as ModType) || store.resolveType(safeName);
       store.setModMeta(safeName, {
@@ -234,19 +510,38 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
     });
 
     // ---- 其它目录 ----
+    /** 允许通过管理台增删文件的目录（来自生效规则，不是 config 死值）。 */
+    const managedDirs = (): string[] => effectiveRules().map((r) => normPosix(r.path)).filter(Boolean);
+
+    const inManagedDir = (rel: string): boolean => {
+      const norm = normalizeRel(rel);
+      if (!norm) return false;
+      return managedDirs().some((d) => norm === d || norm.startsWith(`${d}/`));
+    };
+
     scope.get("/api/dirs", async () => {
-      const dirs = (cfg.dirs ?? []).map((d) => {
+      const dirs = effectiveRules().map((d) => {
         const rel = normPosix(d.path);
         const abs = path.join(core.repoRoot, ...rel.split("/"));
         const files = listFiles(abs);
+        let bytes = 0;
+        for (const r of files) {
+          try {
+            bytes += fs.statSync(path.join(abs, ...r.split("/"))).size;
+          } catch {
+            /* 竞态 */
+          }
+        }
         return {
           path: rel,
           tier: d.tier ?? "authoritative",
           owner: d.owner ?? "both",
           mode: d.mode ?? "mirror",
           perAccount: !!d.perAccount,
+          linePrefix: d.linePrefix,
+          keyStyle: d.keyStyle,
           fileCount: files.length,
-          bytes: files.reduce((s, r) => s + fs.statSync(path.join(abs, ...r.split("/"))).size, 0),
+          bytes,
         };
       });
       return { dirs };
@@ -254,8 +549,9 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
 
     scope.get("/api/tree", async (request, reply) => {
       const q = (request.query ?? {}) as { dir?: string };
-      const dir = normPosix(q.dir ?? "");
+      const dir = normalizeRel(q.dir ?? "");
       if (!dir) return reply.code(400).send({ error: "缺 dir" });
+      if (!inManagedDir(dir)) return reply.code(400).send({ error: "不在同步目录里" });
       const abs = resolveWithin(core.repoRoot, dir);
       if (abs === null) return reply.code(400).send({ error: "非法目录" });
       const entries = listFiles(abs).map((rel) => {
@@ -287,10 +583,16 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
         }
       }
       if (!fileBuf || !fileName) return reply.code(400).send({ error: "没收到文件" });
-      const dir = normPosix(fields.dir ?? "");
+      const dir = normalizeRel(fields.dir ?? "");
       if (!dir) return reply.code(400).send({ error: "缺 dir" });
-      const sub = normPosix(fields.subdir ?? "");
-      const rel = [dir, sub, path.basename(fileName.replace(/\\/g, "/"))].filter(Boolean).join("/");
+      if (!inManagedDir(dir)) return reply.code(400).send({ error: "不在同步目录里" });
+      const sub = normalizeRel(fields.subdir ?? "");
+      const base = path.basename(fileName.replace(/\\/g, "/"));
+      if (!base || validateRel(base) !== null) return reply.code(400).send({ error: "文件名不合法" });
+      const rel = [dir, sub, base].filter(Boolean).join("/");
+      const reason = validateRel(rel);
+      if (reason !== null) return reply.code(400).send({ error: "路径不合法" });
+      if (!inManagedDir(rel)) return reply.code(400).send({ error: "不在同步目录里" });
       store.writeRepoFile(rel, fileBuf, "上传覆盖前留档", "admin");
       core.invalidateManifest();
       return { ok: true, path: rel };
@@ -298,8 +600,9 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
 
     scope.delete("/api/dirs/file", async (request, reply) => {
       const q = (request.query ?? {}) as { path?: string };
-      const rel = normPosix(q.path ?? "");
+      const rel = normalizeRel(q.path ?? "");
       if (!rel) return reply.code(400).send({ error: "缺 path" });
+      if (!inManagedDir(rel)) return reply.code(400).send({ error: "不在同步目录里" });
       const item = store.deleteRepoFile(rel, "file", "管理台删除", "admin");
       if (!item) return reply.code(404).send({ error: "没有这个文件" });
       core.invalidateManifest();
@@ -307,19 +610,18 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
     });
 
     // ---- config 在线编辑 ----
-    const inConfigDirs = (rel: string): boolean =>
-      configDirs.some((d) => rel === d || rel.startsWith(`${d}/`));
+    /** 规整后落在 config_dirs 之内才算数：`config/../mods/a.jar` 必须被拒。 */
+    const inConfigDirs = (rel: string): boolean => {
+      const norm = normalizeRel(rel);
+      if (!norm) return false;
+      return configDirs.some((d) => norm === d || norm.startsWith(`${d}/`));
+    };
 
-    /** 目录排在前、再按名字排（懒加载每层都可能用到，抽出来）。 */
     const byDirThenName = (a: any, b: any): number => {
       if (!!a.isDir !== !!b.isDir) return a.isDir ? -1 : 1;
       return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
     };
 
-    /**
-     * 只读「一层」：列出 absDir 的直接子项，不再往里递归。
-     * 目录不做 stat（只看类型就够，省掉成千上万次系统调用）。
-     */
     const listOneLevel = (absDir: string, prefix: string): any[] => {
       let items: fs.Dirent[] = [];
       try {
@@ -348,23 +650,29 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       return out;
     };
 
-    /**
-     * config 目录树（按目录懒加载）：不带 path = 顶层（各 config 目录的直接子项）；
-     * 带 path = 该目录的直接子项。前端点开一级才拉一级，不再一次性递归读全树。
-     * 每项带当前生效的同步策略（shared=全服统一 / union=每人一份 / line-union=按项合并）。
-     */
+    const strategyCtx = (): StrategyContext => ({
+      base: baseRules(),
+      overrides: store.strategies(),
+      repoRoot: core.repoRoot,
+    });
+
     scope.get("/api/config/tree", async (request, reply) => {
       const q = (request.query ?? {}) as { path?: string };
-      const rel = normPosix(q.path ?? "");
+      const rel = normalizeRel(q.path ?? "");
       const withStrategy = (entries: any[]): any[] =>
         entries.map((e) => {
-          const s = effectiveStrategy(strategyCtx(), e.path);
+          const ctx = strategyCtx();
+          const s = effectiveStrategy(ctx, e.path);
           return {
             ...e,
             strategy: s.mode,
             strategyInherited: !s.own && s.mode !== "shared",
             linePrefix: s.linePrefix,
             keyStyle: s.keyStyle,
+            // 与 POST /api/config/strategy 的校验同口径：可设 = 在全服统一目录的下层；
+            // 目录能设「每人一份」，单文件还能额外选「按项合并」。
+            canSetStrategy: isOverridablePath(ctx, e.path),
+            canSetLineUnion: isOverridablePath(ctx, e.path) && !e.isDir,
           };
         });
       if (!rel) {
@@ -384,21 +692,16 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
     });
 
     // ---- 「全服统一 / 每人一份 / 按项合并」策略 ----
-    const strategyCtx = (): StrategyContext => ({
-      base: cfg.dirs ?? [],
-      overrides: store.strategies(),
-      repoRoot: core.repoRoot,
-    });
-
-    const applyStrategies = (): void => {
-      core.setDirs(buildEffectiveDirs(strategyCtx()));
-    };
-
     scope.get("/api/config/strategy", async () => ({
       overrides: store.strategies(),
-      dirs: buildEffectiveDirs(strategyCtx()),
-      overridableDirs: (cfg.dirs ?? [])
-        .filter((d) => (d.tier ?? "").toLowerCase() === "authoritative" && (d.mode ?? "").toLowerCase() === "mirror" && !d.perAccount)
+      dirs: effectiveRules(),
+      overridableDirs: baseRules()
+        .filter(
+          (d) =>
+            (d.tier ?? "").toLowerCase() === "authoritative" &&
+            (d.mode ?? "").toLowerCase() === "mirror" &&
+            !d.perAccount
+        )
         .map((d) => normPosix(d.path)),
     }));
 
@@ -409,7 +712,7 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
         linePrefix?: string;
         keyStyle?: KeyStyle;
       };
-      const rel = normPosix(body.path ?? "");
+      const rel = normalizeRel(body.path ?? "");
       const mode = (body.mode ?? "shared") as StrategyMode;
       if (!["shared", "union", "line-union"].includes(mode)) {
         return reply.code(400).send({ error: "mode 只能是 shared / union / line-union" });
@@ -435,29 +738,40 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
             ? { linePrefix: body.linePrefix ?? "", keyStyle: (body.keyStyle ?? "option") as KeyStyle }
             : {}),
         };
-        // 先铺底再落策略：铺底用的是「切之前那份全服统一内容」
         seeded = seedProfiles(strategyCtx(), rel, override);
         store.setStrategy(override);
       }
-      applyStrategies();
-      return { ok: true, overrides: store.strategies(), dirs: buildEffectiveDirs(strategyCtx()), seeded, removed };
+      core.setDirs(
+        buildEffectiveDirs({ base: baseRules(), overrides: store.strategies(), repoRoot: core.repoRoot })
+      );
+      return { ok: true, overrides: store.strategies(), dirs: effectiveRules(), seeded, removed };
     });
 
     scope.get("/api/config/file", async (request, reply) => {
       const q = (request.query ?? {}) as { path?: string };
-      const rel = normPosix(q.path ?? "");
+      const rel = normalizeRel(q.path ?? "");
       if (!rel || !inConfigDirs(rel)) return reply.code(400).send({ error: "只允许改 config 目录" });
       const abs = resolveWithin(core.repoRoot, rel);
       if (abs === null || !fs.existsSync(abs)) return reply.code(404).send({ error: "没有这个文件" });
       const st = fs.statSync(abs);
+      if (st.isDirectory()) return reply.code(400).send({ error: "这是目录" });
       if (st.size > TEXT_EDIT_MAX) {
-        return { path: rel, content: "", size: st.size, mtime: st.mtime.toISOString(), binary: true };
+        return { path: rel, content: "", size: st.size, mtime: st.mtime.toISOString(), binary: true, tooLarge: true };
       }
       const buf = fs.readFileSync(abs);
-      const isBinary = buf.includes(0);
+      // 二进制判定：NUL 一定算；再要求「能按 UTF-8 解码回来」才当文本，
+      // 否则 GBK 文件会被解成 U+FFFD 再写回去，原字节永久丢失。
+      const hasNul = buf.includes(0);
+      let text = "";
+      let isBinary = hasNul;
+      if (!hasNul) {
+        text = buf.toString("utf-8");
+        if (Buffer.from(text, "utf-8").compare(buf) !== 0) isBinary = true;
+      }
       return {
         path: rel,
-        content: isBinary ? "" : buf.toString("utf-8"),
+        content: isBinary ? "" : text,
+        contentBase64: isBinary ? buf.toString("base64") : undefined,
         size: st.size,
         mtime: st.mtime.toISOString(),
         binary: isBinary,
@@ -465,20 +779,37 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
     });
 
     scope.put("/api/config/file", async (request, reply) => {
-      const body = (request.body ?? {}) as { path?: string; content?: string; note?: string };
-      const rel = normPosix(body.path ?? "");
+      const body = (request.body ?? {}) as {
+        path?: string;
+        content?: string;
+        contentBase64?: string;
+        note?: string;
+      };
+      const rel = normalizeRel(body.path ?? "");
       if (!rel || !inConfigDirs(rel)) return reply.code(400).send({ error: "只允许改 config 目录" });
-      if (typeof body.content !== "string") return reply.code(400).send({ error: "缺 content" });
-      const { history } = store.writeRepoFile(rel, Buffer.from(body.content, "utf-8"), body.note ?? "在线编辑前留档", "admin");
+      // 二进制文件（GBK 配置、NBT 之类）不能走 UTF-8 字符串：前端读到时 content 是空串，
+      // 必须用 contentBase64 原样送回来，否则一存就把原字节毁成替换字符。
+      let buf: Buffer;
+      if (typeof body.contentBase64 === "string") {
+        buf = Buffer.from(body.contentBase64, "base64");
+      } else if (typeof body.content === "string") {
+        buf = Buffer.from(body.content, "utf-8");
+      } else {
+        return reply.code(400).send({ error: "缺 content 或 contentBase64" });
+      }
+      if (buf.length > TEXT_EDIT_MAX) return reply.code(413).send({ error: "内容太大（上限 2 MB）" });
+      const { history } = store.writeRepoFile(rel, buf, body.note ?? "在线编辑前留档", "admin");
       core.invalidateManifest();
       return { ok: true, historyId: history?.id ?? null };
     });
 
     // ---- 回收站 ----
-    scope.get("/api/recycle", async () => ({
+    const recyclePayload = () => ({
       items: store.recycleList(),
       settings: { ...store.settings(), usedBytes: store.recycleUsedBytes() },
-    }));
+    });
+
+    scope.get("/api/recycle", async () => recyclePayload());
 
     scope.post("/api/recycle/:id/restore", async (request, reply) => {
       const id = (request.params as any).id;
@@ -491,33 +822,46 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
     scope.delete("/api/recycle/:id", async (request, reply) => {
       const id = (request.params as any).id;
       if (!store.recyclePurge(id)) return reply.code(404).send({ error: "找不到" });
-      return { ok: true };
+      return recyclePayload();
     });
 
-    scope.post("/api/recycle/purge", async () => ({ ok: true, removed: store.recyclePurgeAll() }));
+    scope.post("/api/recycle/purge", async () => ({ ok: true, removed: store.recyclePurgeAll(), ...recyclePayload() }));
 
     scope.put("/api/recycle/settings", async (request) => {
-      const body = (request.body ?? {}) as { keepDays?: number; keepBytes?: number };
-      const s = store.setSettings({
-        recycleKeepDays: typeof body.keepDays === "number" ? body.keepDays : undefined,
-        recycleKeepBytes: typeof body.keepBytes === "number" ? body.keepBytes : undefined,
-      });
+      const body = (request.body ?? {}) as {
+        keepDays?: number;
+        keepBytes?: number;
+        recycleKeepDays?: number;
+        recycleKeepBytes?: number;
+        historyKeepDays?: number;
+        historyKeepBytes?: number;
+      };
+      const pick = (...vals: Array<number | undefined>): number | undefined =>
+        vals.find((v) => typeof v === "number" && Number.isFinite(v) && v >= 0);
+      store.setSettings({
+        recycleKeepDays: pick(body.recycleKeepDays, body.keepDays),
+        recycleKeepBytes: pick(body.recycleKeepBytes, body.keepBytes),
+        historyKeepDays: pick(body.historyKeepDays),
+        historyKeepBytes: pick(body.historyKeepBytes),
+      } as any);
       store.recycleEnforce();
       store.historyEnforce();
-      return { settings: s };
+      return recyclePayload();
     });
 
     // ---- 版本历史 ----
     scope.get("/api/history", async (request) => {
       const q = (request.query ?? {}) as { path?: string };
-      const rel = normPosix(q.path ?? "");
+      const rel = normalizeRel(q.path ?? "");
       return { items: store.historyList(rel) };
     });
 
     scope.get("/api/history/:id/content", async (request, reply) => {
       const got = store.historyGet((request.params as any).id);
       if (!got) return reply.code(404).send({ error: "找不到" });
+      const name = path.basename(got.item.path);
       reply.header("Content-Type", "application/octet-stream");
+      reply.header("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
       return reply.send(got.buf);
     });
 
@@ -535,35 +879,71 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       return { ok: true, version: m.version };
     });
 
-    scope.get("/api/sync/preview", async () => {
-      if (!instance.configured) {
-        return { configured: false, target: { modsDir: "", configDir: "" }, adds: [], updates: [], removes: [], unchanged: 0 };
-      }
-      const plan = instance.plan();
-      return { configured: true, ...plan };
-    });
+    scope.get("/api/sync/preview", async () => instance.plan());
 
-    scope.post("/api/sync/apply", async () => {
-      if (!instance.configured) return { ok: false, message: "没配置服务端实例路径" };
+    scope.post("/api/sync/apply", async (_request, reply) => {
       const r = instance.apply();
-      return { ok: true, ...r, version: core.version };
+      if (!r.ok) return reply.code(r.failed.length ? 500 : 400).send(r);
+      return { ...r, version: core.version };
     });
 
     scope.get("/api/instance/status", async () => {
       const st = await instance.status();
-      return { running: st.running, configured: instance.configured, raw: st.raw };
+      return {
+        running: st.running,
+        configured: instance.configured,
+        panelConfigured: instance.panelConfigured,
+        instanceRoot: instance.instanceRoot(),
+        raw: st.raw,
+      };
     });
 
-    scope.post("/api/instance/restart", async () => {
-      const r = await instance.restart();
-      return { ok: r.ok, message: r.message };
+    scope.post("/api/instance/restart", async () => instance.restart());
+
+    // ---- agent 包与分发 ----
+    const agentVersionPayload = () => {
+      const meta = store.agentMeta();
+      if (!meta) return null;
+      return { ...meta, url: "/agent/latest.jar", prelaunch: "/api/agent/prelaunch" };
+    };
+
+    // 这两个是给 bootstrap / 安装脚本用的公开端点
+    scope.get("/api/agent/version", async (_request, reply) => {
+      const p = agentVersionPayload();
+      if (!p) return reply.code(404).send({ error: "还没有发布 agent 包" });
+      return p;
     });
 
-    // ---- agent 包 ----
-    const agentJarPath = () => store.agentJarPath();
+    scope.get("/api/agent/latest.jar", async (_request, reply) => {
+      const p = store.agentJarPath();
+      if (!fs.existsSync(p)) return reply.code(404).send({ error: "还没有发布 agent 包" });
+      reply.header("Content-Type", "application/java-archive");
+      return reply.send(fs.createReadStream(p));
+    });
 
     scope.get("/api/agent", async () => {
-      return { latest: store.agentMeta(), clients: store.clients() };
+      const latest = store.agentMeta();
+      const clients = store.clients().map((c) => ({
+        ...c,
+        outdated: latest ? c.agentVersion !== latest.version : false,
+      }));
+      return { latest, clients };
+    });
+
+    scope.get("/api/agent/clients", async () => {
+      const latest = store.agentMeta();
+      return {
+        clients: store.clients().map((c) => ({
+          ...c,
+          outdated: latest ? c.agentVersion !== latest.version : false,
+        })),
+      };
+    });
+
+    scope.delete("/api/agent/clients/:machine", async (request, reply) => {
+      const machine = decodeURIComponent(String((request.params as any).machine ?? ""));
+      if (!store.deleteClient(machine)) return reply.code(404).send({ error: "没有这台机器的记录" });
+      return { ok: true };
     });
 
     scope.post("/api/agent/upload", async (request, reply) => {
@@ -575,15 +955,73 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
         else fields[part.fieldname] = String(part.value ?? "");
       }
       if (!buf) return reply.code(400).send({ error: "没收到 jar" });
-      return { ok: true, latest: store.setAgent(buf, fields.version ?? "0.0.0") };
+      // 版本号优先用手填的；没填就从 jar 的 MANIFEST 里读（build.gradle 会写 Implementation-Version），
+      // 都没有才退成 0.0.0，避免管理台上出现一堆「0.0.0」让 outdated 判断失效。
+      let version = (fields.version ?? "").trim();
+      if (!version) {
+        const meta = readJarMeta(buf);
+        version = (meta.version ?? "").trim();
+      }
+      return { ok: true, latest: store.setAgent(buf, version || "0.0.0") };
     });
 
     scope.get("/api/agent/download", async (_request, reply) => {
-      if (!fs.existsSync(agentJarPath())) return reply.code(404).send({ error: "还没有 agent 包" });
+      const p = store.agentJarPath();
+      if (!fs.existsSync(p)) return reply.code(404).send({ error: "还没有 agent 包" });
+      const st = fs.statSync(p);
       reply.header("Content-Type", "application/java-archive");
-      return reply.send(fs.readFileSync(agentJarPath()));
+      reply.header("Content-Length", String(st.size));
+      reply.header("Content-Disposition", 'attachment; filename="gtnh-sync-agent.jar"');
+      return reply.send(fs.createReadStream(p));
     });
+
+    // 预启动脚本 / 安装脚本：免认证（里面只有服务端地址，没有口令）
+    const serverUrlOf = (request: FastifyRequest): string => {
+      const proto = (request.headers["x-forwarded-proto"] as string) || "http";
+      const host = (request.headers["x-forwarded-host"] as string) || request.headers.host || "127.0.0.1:38080";
+      return `${proto}://${host}`;
+    };
+
+    for (const p of ["/api/agent/prelaunch", "/api/agent/install"]) {
+      scope.get(p, async (request, reply) => {
+        const q = (request.query ?? {}) as { os?: string; serverUrl?: string };
+        const ctx = {
+          serverUrl: q.serverUrl || serverUrlOf(request),
+          packName: core.packInfo().name ?? "",
+        };
+        const body = p.endsWith("prelaunch") ? prelaunchScript(q.os ?? "", ctx) : installScript(q.os ?? "", ctx);
+        reply.header("Content-Type", "text/plain; charset=utf-8");
+        reply.header("Content-Disposition", `inline; filename="${p.split("/").pop()}.txt"`);
+        return reply.send(body);
+      });
+    }
+
+    // ---- 修改管理台口令 ----
+    scope.post("/api/admin/token", async (request, reply) => {
+      const body = (request.body ?? {}) as { current?: string; next?: string };
+      if (!body.current || !safeEqual(String(body.current), adminToken)) {
+        return reply.code(401).send({ error: "当前口令不对" });
+      }
+      const next = String(body.next ?? "").trim();
+      if (next.length < 8) return reply.code(400).send({ error: "新口令至少 8 位" });
+      store.setToken(next);
+      adminToken = next;
+      expectedCookie = cookieValueFor(next);
+      reply.setCookie(COOKIE, expectedCookie, {
+        path: "/",
+        httpOnly: true,
+        sameSite: "lax",
+        maxAge: 60 * 60 * 24 * sessionDays,
+      });
+      return { ok: true, tokenPath: store.adminTokenPath() };
+    });
+
+    // ---- 预置的纯客户端 mod 名单提示 ----
+    scope.get("/api/mods/client-only", async () => ({
+      list: Array.from(store.clientOnlyMods).sort(),
+      count: store.clientOnlyMods.size,
+    }));
   });
 }
 
-export { MAX_UPLOAD, TEXT_EDIT_MAX };
+export { MAX_UPLOAD, TEXT_EDIT_MAX, PROTOCOL, keyOf };

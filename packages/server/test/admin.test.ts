@@ -18,7 +18,16 @@ const COOKIE = "mcsync_admin";
 
 const DIRS: DirRule[] = [
   { path: "mods", tier: "authoritative", owner: "both", mode: "mirror", exclude: ["**/*.disabled"] },
-  { path: "config", tier: "authoritative", owner: "both", mode: "mirror", exclude: [] },
+  // config 的口径是「只覆盖两边都有的，不新增不删除」
+  {
+    path: "config",
+    tier: "authoritative",
+    owner: "both",
+    mode: "mirror",
+    exclude: [],
+    syncAdds: false,
+    syncRemoves: false,
+  },
   { path: "resourcepacks", tier: "authoritative", owner: "both", mode: "mirror", exclude: [] },
   { path: "journeymap", tier: "union", owner: "client", mode: "union", exclude: [], perAccount: true },
 ];
@@ -128,7 +137,7 @@ async function makeCtx(): Promise<Ctx> {
   };
 
   const core = new SyncCore(cfg);
-  const store = new AdminStore(path.join(tmp, "admin"), repo, ["clientonly-1.0.jar"]);
+  const store = new AdminStore(path.join(tmp, "admin"), repo, ["clientonly-1.0.jar"], cfg.admin);
   const instance = new McInstance(cfg, store);
   const app = buildApp(core, { store, instance, cfg });
 
@@ -336,7 +345,7 @@ test("其它目录：列目录 / 树 / 上传 / 删除", async () => {
   assert.ok(!ctx.exists("resourcepacks/sub/new.zip"));
 });
 
-test("回收站保留策略（按大小清最老）", async () => {
+test("回收站保留策略（按大小清最老，但永不删最新一条）", async () => {
   const ctx = await makeCtx();
   // 先塞一个 300B 的，再设上限 200B，删一个大的触发清理
   ctx.write("mods/big.jar", "x".repeat(300));
@@ -347,7 +356,11 @@ test("回收站保留策略（按大小清最老）", async () => {
 
   await json(ctx, { method: "DELETE", url: "/api/mods/big.jar" });
   const rc = await json(ctx, { method: "GET", url: "/api/recycle" });
-  assert.equal(rc.body.items.length, 0); // 超上限，被清
+  // 单个文件就超上限时，最新放进来的这条必须留着——否则用户点「删除」等于永久删除，
+  // 而 UI 还提示「已进回收站」。
+  assert.equal(rc.body.items.length, 1);
+  assert.equal(rc.body.items[0].path, "mods/big.jar");
+  assert.ok(rc.body.settings.usedBytes > 0);
 });
 
 test("同步到服务端：预览 + 执行 + 纯客户端不下发 + config 只覆盖不增删", async () => {
@@ -364,12 +377,12 @@ test("同步到服务端：预览 + 执行 + 纯客户端不下发 + config 只�
 
   const prev = await json(ctx, { method: "GET", url: "/api/sync/preview" });
   assert.equal(prev.status, 200);
-  assert.ok(prev.body.updates.includes("AAA-1.0.jar"));
+  assert.ok(prev.body.updates.includes("mods/AAA-1.0.jar"));
   assert.ok(prev.body.updates.includes("config/shared.cfg"));
-  assert.ok(prev.body.removes.includes("stale.jar"));
-  assert.ok(!prev.body.adds.includes("clientonly-1.0.jar")); // 纯客户端不下发
-  assert.ok(prev.body.configSkippedAdds.includes("config/a.cfg")); // 服务端没有的 config：不推
-  assert.ok(prev.body.configSkippedRemoves.includes("config/server-only.cfg")); // 服务端独有的：不动
+  assert.ok(prev.body.removes.includes("mods/stale.jar"));
+  assert.ok(!prev.body.adds.includes("mods/clientonly-1.0.jar")); // 纯客户端不下发
+  assert.ok(prev.body.skippedAdds.includes("config/a.cfg")); // 服务端没有的 config：不推
+  assert.ok(prev.body.skippedRemoves.includes("config/server-only.cfg")); // 服务端独有的：不动
   assert.ok(!prev.body.adds.includes("config/a.cfg"));
 
   const app2 = await json(ctx, { method: "POST", url: "/api/sync/apply" });
@@ -384,7 +397,9 @@ test("同步到服务端：预览 + 执行 + 纯客户端不下发 + config 只�
   assert.ok(fs.existsSync(path.join(ctx.tmp, "mcs-config", "server-only.cfg"))); // 没被删
 
   // 被覆盖/删除的实例文件应该留了底（AAA、stale、shared.cfg 三个）
-  const backups = fs.readdirSync(path.join(ctx.tmp, "admin", "mcs-backup")).filter((n) => n.endsWith(".blob"));
+  const backups = fs
+    .readdirSync(path.join(ctx.tmp, "admin", "mcs-backup"), { recursive: true, withFileTypes: true })
+    .filter((d) => d.isFile() && d.name.endsWith(".blob"));
   assert.equal(backups.length, 3);
 });
 
