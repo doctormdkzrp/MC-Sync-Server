@@ -1,48 +1,91 @@
 # 架构与接口契约
 
-> 施工口径。改这里 = 改协议，客户端/服务端要一起改并重跑测试。
+改这里等于改协议。客户端与服务端要一起改，并重跑测试。
 
-## 一、一句话
+## 一、整体结构
 
-一个 Node 服务干两件事：① 给客户端发「清单」+ 收「并集档」（同步，协议 2）；② 挂一个网页管理台（人用的）。前端 Vue 3 构建成静态文件由同一个服务发出去。**服务器是唯一真相，客户端照抄。**
+一个 Node 进程提供两类接口。
+
+1. 客户端同步接口：发清单、按清单取文件、接收上交（协议 2）。
+2. 管理台接口与页面：`/api/*` 加 Vue 3 构建产物。
+
+前端产物由同一进程静态托管，服务地址即管理台地址。
+
+服务端持有唯一权威副本。客户端按清单对齐自己的实例目录，只上交 `union` 层的个人数据。
 
 ## 二、数据布局
 
 ```
-repo_root/                          # 权威库（文件柜）
-├── mods/  config/  resourcepacks/  scripts/ …   # 权威档（authoritative，人/管理台改）
+repo_root/                             权威库
+├── mods/  config/  resourcepacks/ …    authoritative 规则原样存放
 ├── profiles/<档案>/
-│   ├── journeymap/  schematics/ …               # 并集档（union，客户端上交）
-│   └── options.key.txt                          # 按键行并集（line-union）
-└── state.json                      # 版本号
-snapshots/                          # 每轮上交的 tar.gz + manifest.json（keep N）
+│   ├── journeymap/                     union 规则，按档案分开
+│   ├── config/a/b                     union 规则保留目录层级
+│   └── options.key.txt                line-union 抽出的按键行
+└── state.json                         版本号
+
+snapshots/                             每轮上交的 tar.gz 与同名 manifest.json，保留 snapshot_keep 份
+<data_dir>/                            回收站、版本历史、agent 包、meta.json
 ```
 
-- `tier=authoritative`：只有人/管理台能改，客户端只下。
-- `tier=union`：客户端上交，服务端合并（并集）；`owner=server` 的 union 不接收上交。
-- `mode=line-union`：单文件规则，上交的是「行」，服务端按键名合并（Minecraft `options.txt` 的 `key_` 行）。
+`data_dir` 默认落在 `state_file` 同级的 `admin/` 目录。回收站与历史不进客户端清单，客户端只看到当前最新版本。
+
+### 三种 tier
+
+| tier | 谁能改 | 客户端 | 说明 |
+| --- | --- | --- | --- |
+| `authoritative` | 管理台或人 | 只下载 | 上交会被拒，原因 `not-union-tier` |
+| `union` | 客户端 | 下载并上交 | 服务端按档案存多份 |
+| `line-union` | 客户端 | 下载并上交 | 单文件规则，按行键合并 |
+
+`owner=server` 的 `union` 规则不接收上交：内容由服务端统一下发，客户端只读。
+
+`perAccount` 关闭时，`union` 规则直接用原路径，所有账号共用一份。
+
+`line-union` 只对单个文件生效，规则 `path` 必须是文件路径。落点由 `lineUnionRepoPath()` 计算：顶层文件写 `profiles/<档案>/<文件名>.key.txt`，嵌套文件保留目录写 `profiles/<档案>/<目录>/<文件名>.key.txt`。
+
+### 取键规则
+
+`line-union` 先跳过行首空白与 BOM，再按键取行。
+
+| `keyStyle` | 取键位置 | 适用 |
+| --- | --- | --- |
+| `prefix` | `:` 与 `=` 中靠前的那个 | Minecraft `options.txt` 的 `key_` 行 |
+| `option` | 第一个 `=`，没有则第一个 `:` | Forge 配置的 `B:名=值` |
+
+`linePrefix` 非空时，行必须以它开头才参与合并。`keyStyle=option` 的 `linePrefix` 可以为空。
+
+服务端 `keyOf()` 与 agent 侧 `OptionsKeyMerger.keyName()` 使用同一套规则，改一处必须同步改另一处。
+
+### 策略覆盖
+
+`authoritative` 且 `mode=mirror` 且 `perAccount=false` 的规则，可在管理台给它的下层文件或目录单独设策略。三个取值：全服统一（默认）、每人一份、按项合并。
+
+生效时，父规则自动把被覆盖的下层加进 `exclude`：文件用原路径，目录用 `<path>/**`。每个覆盖项生成一条独立的 `union` 规则，`perAccount=true`。
+
+约束：顶层目录本身不能设策略，只能设在它下面；同一分支不许嵌套两层策略。
 
 ## 三、客户端同步接口（协议 2）
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/health` | `{"ok":true,"version":N}` |
-| GET | `/manifest?profile=<档案>&refresh=1` | 清单 JSON（缓存，`refresh` 强制重扫） |
-| GET | `/f/<path>` | 返回仓库内该相对路径的原始字节（仅清单里出现过的路径） |
-| POST | `/submit?profile=<档案>` | 上交 tar.gz，头 `X-Sync-Token` |
-| GET | `/agent/version` | 最新 agent 包信息 `{version,sha256,size,uploadedAt}`（公开，自更新壳读） |
-| GET | `/agent/latest.jar` | 最新 agent 包字节（公开） |
+| 方法 | 路径 | 认证 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/health` | 无 | `{"ok":true,"version":N}` |
+| GET | `/manifest?profile=<档案>&refresh=1` | 无 | 清单 JSON，带缓存，`refresh` 强制重扫 |
+| GET | `/f/<path>` | 无 | 仓库内该相对路径的原始字节，仅限清单里出现过的路径 |
+| POST | `/submit?profile=<档案>` | `X-Sync-Token` | 上交 tar.gz |
+| GET | `/agent/version` | 无 | `{version,sha256,size,uploadedAt,url,prelaunch}` |
+| GET | `/agent/latest.jar` | 无 | 最新 agent 包字节，供引导壳自更新 |
 
-拉清单时客户端会带 `X-Agent-Version` 头和 `&machine=<主机名>`，管理台据此显示「哪台机器还在跑旧版」。
+`/f/` 只服务清单里出现过的路径，其余返回 404，不暴露路径是否存在。
 
-### 清单（manifest）结构
+### 清单结构
 
 ```jsonc
 {
   "protocol": 2,
   "version": 7,
   "profile": "Fgod",
-  "generated": "2026-10-18T00:00:00Z",
+  "generated": "2026-11-14T00:00:00Z",
   "dirs": [
     { "path": "mods", "repoPath": "mods", "localPath": "mods",
       "tier": "authoritative", "owner": "both", "mode": "mirror" },
@@ -54,57 +97,97 @@ snapshots/                          # 每轮上交的 tar.gz + manifest.json（k
   "files": [
     { "path": "mods/AAA-1.0.jar", "dir": "mods", "localPath": "mods/AAA-1.0.jar",
       "size": 123, "sha256": "…", "tier": "authoritative", "owner": "both" }
-  ]
+  ],
+  "pack": { "name": "GTNH 2.9.0", "mcVersion": "1.7.10", "loader": "forge" },
+  "serverVersion": "0.4.0"
 }
 ```
 
-- `path` = 仓库内路径（客户端下载用）；`localPath` = 客户端实例内相对路径（落盘用）。
-- 账号档案：`perAccount` 规则的 `repoPath` 前缀 `profiles/<档案>/`，`localPath` 不带前缀。
+`path` 是仓库内路径，客户端下载用。`localPath` 是客户端实例内相对路径，落盘用。`pack` 与 `serverVersion` 是 v0.4 新增的可选字段，旧 agent 忽略也不影响同步。
 
-### 上交（submit）语义
+### 上交语义
 
-- tar.gz 成员按「客户端实例内相对路径」命名，服务端按 union 规则映射到仓库路径。
-- 权威档成员（如 `mods/hack.jar`）→ 拒绝，原因 `not-union-tier`；路径穿越/绝对路径 → 拒绝，绝不落盘。
-- `line-union` 成员：按 `linePrefix` 取键名合并，上交的赢；无有效键行 → `no-key-lines`。
-- 成功后版本号 +1、落快照、清清单缓存。
+tar.gz 成员按客户端实例内相对路径命名，服务端按 `union` 规则映射到仓库路径。
 
-### 安全
+| 情况 | 结果 |
+| --- | --- |
+| 落在 `union` 规则下 | 写入对应仓库路径，记入 `accepted` |
+| 落在 `authoritative` 规则下或不在任何规则下 | 拒绝，原因 `not-union-tier` |
+| 路径含 `..` | 拒绝，原因 `parent-traversal` |
+| 绝对路径或带盘符 | 拒绝，原因 `absolute-path` |
+| 路径含 NUL 或为空 | 拒绝，原因 `invalid-path` |
+| 解析后越出 `repo_root` | 拒绝，原因 `unsafe-path` |
+| `line-union` 成员无有效键行 | 拒绝，原因 `no-key-lines` |
 
-- 客户端接口只认 `X-Sync-Token`；管理台另用一套口令（cookie）。
-- `/f/` 只服务清单里出现过的路径，否则 404（不暴露存在性）；路径穿越 403/404。
-- 面板不暴露公网，仅 Tailscale/内网可达。
+`line-union` 成员按键合并：服务端已有内容里同键的行被替换，新键追加，其余行保留。
+
+上交成功后版本号加 1，落一份快照，清清单缓存。请求体上限 1 GiB，解压后上限 4 GiB。
+
+### 客户端上报
+
+agent 拉清单时带以下请求头，管理台据此显示客户端状态。
+
+```
+x-agent-version: 0.4.0
+x-agent-machine: DESKTOP-ABC
+x-agent-platform: win32
+x-agent-pack: GTNH 2.9.0
+```
+
+旧版的 `x-agent-version` 与 `?machine=` 查询参数仍然识别。
 
 ## 四、管理台
 
-已实现。**接口清单以 `docs/ADMIN_API.md` 为准**（最全；改接口先改它）。要点：
+认证用 cookie `mcsync_admin`，值为口令的 HMAC。除 `/api/login` 与 `/api/session` 外，所有 `/api/*` 都要带。
 
-- 认证：`POST /api/login` → cookie `mcsync_admin`；除 `/api/login`、`/api/session` 外都要带。
-- 出错统一 `{"error":"…"}` + 400（参数）/ 401（未登录）/ 404（找不到）/ 409（冲突）。
-- 「同步到 MC 服务端」分两步：先 `POST /api/sync-to-server`（mode=preview）拿 diff，人确认后再带 `confirm` 执行。
-- 前端源码 `packages/web`（Vue 3 + Vite），构建产物 `dist/` 由同一个服务静态发；所以服务地址 = 管理台地址。
+接口清单以 [`ADMIN_API.md`](ADMIN_API.md) 为准。约定如下：
 
-## 五、配置（config.json）
+- 出错统一返回 `{"error":"…"}`。
+- 状态码：400 参数错或路径越界，401 未登录，404 找不到，409 冲突，429 登录尝试过多，500 服务端内部错误。
+- 500 不返回堆栈。
 
-```jsonc
-{
-  "repo_root": "/srv/gtnh-sync/repo",
-  "state_file": "/var/lib/gtnh-sync/state.json",
-  "snapshot_dir": "/var/lib/gtnh-sync/snapshots",
-  "snapshot_keep": 20,
-  "listen": { "host": "0.0.0.0", "port": 38080 },
-  "submit_token_file": "/etc/gtnh-sync/submit.token",
-  "dirs": [ /* 见测试里的 DIRS_PROFILE */ ],
-  "admin": {
-    "token_file": "/etc/gtnh-sync/admin.token",
-    "recycle_keep_days": 30,
-    "recycle_keep_bytes": 2147483648,
-    "mc_instance_mods": "/opt/mcsmanager/…/mods",
-    "mc_instance_config": "/opt/mcsmanager/…/config"
-  }
-}
-```
+## 五、服务端实例联动
 
-## 六、部署
+「同步到 MC 服务端」把权威库推到已运行的 MC 服务端实例目录。
 
-- Docker（`deploy/Dockerfile` + compose，待补）；systemd 直跑亦可。
-- E3 上 Node 20.12.2（MCSManager 自带），目标 `engines: node>=20`。
+| 内容 | 行为 |
+| --- | --- |
+| mods | 按类型跳过 `client` 的 mod；目标是平铺目录，默认只比顶层 |
+| config | 只覆盖两端同名的文件，不新增也不删除服务端专有文件 |
+| 删除 | 目标目录里多余的文件先备份再删，`keepFiles` 白名单里的不删 |
+| 覆盖 | 覆盖前备份到 `data_dir/mcs-backup/` |
+
+界面先给差异清单（`adds`、`updates`、`removes`、`unchanged`，外加 `configSkippedAdds` 与 `configSkippedRemoves`），确认后才执行。
+
+`instanceModsDir` 与 `instanceConfigDir` 都为空时视为未配置，接口返回 `configured:false`，只报差异不动手。
+
+重启走 MCSManager 面板 API：`apikey` 放 URL 查询参数，必带 `X-Requested-With: XMLHttpRequest` 与 `Content-Type: application/json; charset=utf-8`，只认 `data.status === 200`。失败时 `data.data` 是中文错误串，不能当成功。
+
+## 六、配置
+
+配置文件是 JSON，缺字段走默认值。字段表见 [README 配置说明](../README.md#配置说明)，样例见 [`deploy/config.example.json`](../deploy/config.example.json)。
+
+生效的目录规则取 `config.json` 的 `dirs`。若 `data_dir/meta.json` 里有 `dirRules`，整体替换前者。管理台「同步规则」页写的就是 `dirRules`，清空后回到配置文件里的规则。
+
+环境变量覆盖在配置文件之后应用，优先级更高。
+
+## 七、部署
+
+镜像多阶段构建，运行层为 `node:20-bookworm-slim`，非 root（uid 10001），`HEALTHCHECK` 打 `/health`。
+
+容器内目录约定：
+
+| 路径 | 内容 |
+| --- | --- |
+| `/config` | `config.json`、两个令牌文件，只读挂载 |
+| `/data` | 状态、快照、回收站、历史、agent 包 |
+| `/repo` | 权威库 |
+| `/mcs-instance` | MCSManager 实例目录 |
+| `/app/dist` | 服务端编译产物 |
+| `/app/web` | 管理台前端产物 |
+
+`MCSYNC_CONFIG` 指定配置文件路径。前端目录按 `admin.web_dist` → `MCSYNC_WEB_DIST` → 自动推导的顺序查找，自动推导兼容源码布局与容器布局。
+
+裸机部署有两条路。`scripts/install-server.sh`（Linux）与 `scripts/install-server.ps1`（Windows）负责目录、依赖、令牌、服务注册；`packages/server/src/cli/setup.ts`（`npm run setup`）只负责生成配置文件，可在已有目录结构的环境里单独使用。
+
+systemd 单元见 [`deploy/mc-sync-server.service`](../deploy/mc-sync-server.service)。

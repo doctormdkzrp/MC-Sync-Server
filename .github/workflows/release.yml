@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: 构建发布件
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: packages/server/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: 构建服务端与前端
+        run: |
+          npm --prefix packages/server ci
+          npm --prefix packages/server run build
+          npm --prefix packages/web ci
+          npm --prefix packages/web run build
+
+      - name: 构建 agent
+        working-directory: packages/agent
+        run: ./gradlew build
+
+      - name: 构建 agent-bootstrap
+        working-directory: packages/agent-bootstrap
+        run: ./gradlew build
+
+      - name: 汇总发布件
+        run: |
+          mkdir -p dist-release
+          cp packages/agent/build/libs/gtnh-sync-agent.jar dist-release/
+          cp packages/agent-bootstrap/build/libs/gtnh-sync-bootstrap.jar dist-release/
+          tar -C packages/web/dist -czf dist-release/mc-sync-web-${{ github.ref_name }}.tar.gz .
+          tar -C packages/server -czf dist-release/mc-sync-server-${{ github.ref_name }}.tar.gz dist package.json package-lock.json
+          cd dist-release
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 创建 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-release/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

@@ -63,3 +63,78 @@
   - E3 已发布 **0.3.2**（sha256 `66b6334f…`，103,104 字节）：`/agent/version` 与 `/agent/latest.jar` 两条公开端点回读一致；现网两台（ZRP-PC 0.3.1、DESKTOP-D3N2SVD 0.3.0）下次开游戏会自动换。
   - 换包安全性核过：新旧 jar 的 agent 类清单**逐条相同**（26 个类，Premain-Class 一致），新包不引用任何外部类（老的 233KB 那份是「mod jar 兼当 agent」，带 56 个 mod 类和资源；纯 agent 包更小更合适）。
 - [ ] 笔记本换壳 + 指向新服务端（待其开机）；之后老 Python 服务端 38080 可下线。
+
+## M8 v0.4.0：通用化 + 可视化配置 + 规范开源（2026-11-14）
+
+本版目标：不再专用于 GTNH，让陌生使用者照文档能部署；同步规则从改 JSON 变成网页里点。
+
+### A. 界面与规则
+
+- [x] 新增「同步规则」页：不加 JSON 也能改 `dirs`，带行内校验（`packages/web/src/views/Rules.vue`，可检查、可恢复 config.json 默认、可看面板覆盖状态）
+- [x] 五个内置模板 `gtnh` / `forge-modern` / `fabric` / `vanilla-ish` / `minimal`，可一键套用
+- [x] 首次进入引导：没有整合包信息或规则为空时在总览页给出横幅，可一键套模板
+- [x] 总览页顶部加整合包信息卡（`packages/web/src/components/PackCard.vue`）
+- [x] Agent 页改为每台机器一行，可删离线机器、可复制安装命令、可下载预启动脚本
+- [ ] 所有页面显示「未配置」状态：目前 `Mods` 页与总览的实例状态标记会显示，`Config`、`其它目录`、回收站页仍不提示
+- [x] 五个模板的后端数据：`packages/server/src/admin/presets.ts`
+- [x] 规则接口：`GET/PUT /api/dirs/rules`、`/validate`、`/reset`、`/preset`
+- [x] 首次引导所需的 `/api/system`、`/api/pack`
+
+### B. 服务端
+
+- [x] `pack` 字段：整合包名、游戏版本、加载器、加载器版本、备注，只作展示
+- [x] `config.json` 升到 v2，旧配置可原样启动；新增字段走默认值
+- [x] 环境变量覆盖：`MCSYNC_CONFIG`、`MCSYNC_HOST`、`MCSYNC_PORT`、`MCSYNC_REPO_ROOT`、`MCSYNC_DATA_DIR`、`MCSYNC_SUBMIT_TOKEN`、`MCSYNC_ADMIN_TOKEN`、`MCSYNC_PACK_NAME`、`MCSYNC_WEB_DIST`
+- [x] 管理台接口：`/api/system`、`/api/pack`、`/api/dirs/rules` 四个动作、`/api/agent/clients`、`/api/admin/token`
+- [x] 公开脚本端点 `/api/agent/prelaunch`、`/api/agent/install`，按 `os` 出对应脚本，内容永远以 0 退出
+- [x] 登录限流（默认 10 次 / 300 秒）、会话天数可配（默认 30 天）
+- [x] 管理台口令不再默认 `admin`：首次启动随机生成，写 `data/admin/admin.token` 并打印
+- [x] 规则校验：路径、枚举、`line-union` 必须有取键方式，重复与重叠给提示
+
+### C. 客户端
+
+- [x] agent 升到 0.4.0，新增命令行：`sync`、`init`、`doctor`、`version`
+- [x] 退出码区分：0 成功、1 有失败项、2 配置或参数错、3 服务端不可达
+- [x] `init` 直接生成配置文件，`doctor` 逐项自检
+- [x] 上报 `x-agent-platform` 与 `x-agent-pack`，管理台能看到平台与整合包
+
+### D. 部署
+
+- [x] `deploy/Dockerfile` 多阶段构建，非 root（uid 10001），带 `HEALTHCHECK` 打 `/health`
+- [x] `deploy/docker-compose.yml` 支持 `.env`，端口默认只绑 `127.0.0.1`
+- [x] `deploy/.env.example`
+- [x] `scripts/install-server.sh`（Linux）+ `scripts/install-server.ps1`（Windows），幂等，生成随机口令
+- [x] `packages/server/src/cli/setup.ts`（`npm run setup`）：生成配置、规则、令牌，带 `--yes` 可无人值守
+- [x] `deploy/config.example.json`（容器）与 `deploy/config.bare.example.json`（裸机）分开
+- [x] `.dockerignore`
+- [x] `scripts/build-release.sh`、`scripts/dev.sh`、`scripts/dev.ps1`
+
+### E. 安全修复
+
+- [x] 认证改为规范化 pathname 精确匹配，修掉 absolute-form 请求绕过
+- [x] 路径处理统一走 `normalizeRel` + `validateRel` + `resolveWithin`，不再裸 join
+- [x] 全局错误处理：路径类错误返回 400，其它返回 500 且不吐堆栈
+- [x] 上交解包加解压上限（1 GiB × 4），超限返回 400
+- [x] 口令比较用 `timingSafeEqual`
+- [x] 状态文件丢失时版本号从快照文件名恢复，`pruneSnapshots` 不删最新一份
+- [x] 回收站与版本历史不删刚写进去的那条，至少保留一条
+- [x] 客户端新增 `SafePaths`：删除前用 `toRealPath` 复核真实位置，扫描时跳过链接目录，避免顺着 junction 删到实例外
+- [x] 客户端删除只删文件，空目录单独收尾，不整树删
+
+### F. 文档与仓库规范
+
+- [x] `README.md` 与 `README.en.md` 重写：同步机制、容器与裸机两条起步路径、界面表、配置字段表、常用操作表、文档索引
+- [x] `docs/ARCHITECTURE.md` 按实际实现重写
+- [x] `docs/ADMIN_API.md` 按实际接口重写，标注请求与响应、错误码
+- [x] `docs/SPEC.md` 补同步语义：两层 tier、三种 mode、三种策略
+- [x] 新增 `CONTRIBUTING.md`：本地跑法、提交信息格式、三条历史提交的改写对照
+- [x] 新增 `CHANGELOG.md`（Keep a Changelog）、`SECURITY.md`
+- [x] 新增 `.editorconfig`
+- [x] `.gitignore` 分组重写
+- [x] GitHub Actions：`ci.yml`（服务端 Node 20/22、前端、agent）、`release.yml`（打 tag 出产物与 sha256）
+- [x] Issue 模板
+
+### G. 待办
+
+- [ ] 笔记本换壳 + 指向新服务端，老 Python 服务端 38080 下线
+- [ ] `Config`、`其它目录`、回收站页补「未配置」提示（当前只有 `Mods` 页与总览状态标记有，同 A 段最后一条）

@@ -1,131 +1,611 @@
-# 管理台接口契约（/api/*）
+# 管理台接口
 
-> 前端与后端按此实现，谁也别自作主张改字段。认证：cookie（`mcsync_admin`），除 `/api/login`、`/api/session` 外都要带。
-> 返回一律 JSON；出错 `{ "error": "..." }` + 相应状态码（400 参数错 / 401 未登录 / 404 没有 / 409 冲突）。
+本文档对应服务端 `packages/server/src/admin/routes.ts`。字段名与取值以代码为准，改动接口要同步改这里。
 
 ## 认证
 
-| 方法 | 路径 | 请求 | 回应 |
-|---|---|---|---|
-| POST | `/api/login` | `{"token":"..."}` | `{"ok":true}`（Set-Cookie） |
-| POST | `/api/logout` | — | `{"ok":true}` |
-| GET | `/api/session` | — | `{"authed":true/false}` |
+除少数公开端点外，所有 `/api/*` 都需要带 cookie `mcsync_admin`。
 
-## 总览
+公开端点按完整路径精确匹配，不带前缀放行：`POST /api/login`、`POST /api/logout`、`GET /api/session`、`GET /api/agent/version`、`GET /api/agent/latest.jar`、`GET /api/agent/prelaunch`、`GET /api/agent/install`。
 
-| GET | `/api/overview` | — | `{"version":N,"mods":N,"configFiles":N,"repoBytes":N,"lastSubmit":{"at":..,"profile":"Fgod"},"recycle":{"count":N,"bytes":N},"instance":{"running":true}}` |
+cookie 值是口令的 HMAC-SHA256，不是口令本身。客户端不需要计算，登录后由浏览器自动携带。
+
+登录失败返回 401，同一 IP 在 `admin.login_window_seconds` 窗口内失败 `admin.login_max_attempts` 次后返回 429。
+
+在反向代理后面部署时，把 `admin.trust_proxy` 设为 `true`，限流与审计才能拿到真实客户端地址。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/login` | 登录 |
+| POST | `/api/logout` | 退出 |
+| GET | `/api/session` | 查询登录状态 |
+| POST | `/api/admin/token` | 修改口令 |
+
+### POST /api/login
+
+```http
+POST /api/login
+Content-Type: application/json
+
+{"token":"<管理台口令>"}
+```
+
+成功返回 `{"ok":true}` 并下发 cookie。口令错误返回 401 `{"error":"口令不对"}`，触发限流返回 429 `{"error":"失败次数过多，请稍后再试"}`。
+
+### GET /api/session
+
+```json
+{"authed": true}
+```
+
+### POST /api/admin/token
+
+```json
+{"current": "<当前口令>", "next": "<新口令，至少 8 位>"}
+```
+
+成功返回 `{"ok":true,"tokenPath":"<口令文件路径>"}`，同时换发 cookie。当前口令不对返回 401，新口令过短返回 400。
+
+## 错误约定
+
+- 出错统一返回 `{"error":"中文说明"}`。
+- 状态码含义：400 参数错或路径越界，401 未登录或口令不对，404 目标不存在，409 冲突，413 内容过大，429 尝试过于频繁，500 服务端内部错误。
+- 500 不返回堆栈。
+
+## 系统与整合包
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/system` | 版本、平台、路径、整合包与规则概况 |
+| GET | `/api/pack` | 读整合包信息与模板列表 |
+| PUT | `/api/pack` | 写整合包信息 |
+| GET | `/api/overview` | 总览统计 |
+
+### GET /api/system
+
+```json
+{
+  "serverVersion": "0.4.0",
+  "protocol": 2,
+  "node": "v20.11.0",
+  "platform": "linux",
+  "repoRoot": "/repo",
+  "dataDir": "/data/admin",
+  "pack": {"name": "GTNH 2.9.0", "mcVersion": "1.7.10", "loader": "forge"},
+  "dirsCount": 7,
+  "adminEnabled": true,
+  "instanceConfigured": true,
+  "panelConfigured": true,
+  "version": 42
+}
+```
+
+`version` 是当前仓库版本号，客户端对齐时用它判断是否需要重新取清单。
+
+### GET /api/pack
+
+```json
+{
+  "pack": {"name": "GTNH 2.9.0", "mcVersion": "1.7.10", "loader": "forge", "loaderVersion": "10.13.4.1614", "notes": ""},
+  "presets": [
+    {"id": "gtnh", "name": "GTNH", "description": "GTNH 1.7.10 Forge",
+     "pack": {"name": "GTNH", "mcVersion": "1.7.10", "loader": "forge"},
+     "dirs": [ … ]}
+  ]
+}
+```
+
+`presets` 是内置模板的完整内容，含 `pack` 与 `dirs`，界面可直接用。
+
+### PUT /api/pack
+
+请求体是 `PackInfo`，所有字段可省略。
+
+| 字段 | 上限 | 取值 |
+| --- | --- | --- |
+| `name` | 120 字符 | 任意 |
+| `mcVersion` | 40 字符 | 任意 |
+| `loader` | — | `forge` / `fabric` / `neoforge` / `quilt` / `vanilla` / `other` |
+| `loaderVersion` | 60 字符 | 任意 |
+| `notes` | 2000 字符 | 任意 |
+
+`loader` 不在白名单内返回 400 `{"error":"loader 取值不合法"}`。成功返回 `{"ok":true,"pack":{…}}`。
+
+整合包信息会写进客户端清单的 `pack` 字段，只用于展示。
+
+### GET /api/overview
+
+```json
+{
+  "version": 42,
+  "pack": {"name": "GTNH 2.9.0"},
+  "mods": 231,
+  "configFiles": 1184,
+  "repoBytes": 524288000,
+  "repoFiles": 15731,
+  "lastSubmit": {"at": "2026-11-14T02:00:00.000Z", "profile": "Fgod"},
+  "recycle": {"count": 3, "bytes": 1048576},
+  "settings": {"recycleKeepDays": 30, "recycleKeepBytes": 2147483648, "historyKeepDays": 30, "historyKeepBytes": 2147483648},
+  "instance": {"running": true, "configured": true},
+  "clients": 4,
+  "agent": {"version": "0.4.0", "size": 103104, "uploadedAt": "2026-11-14T01:00:00.000Z"}
+}
+```
+
+`mods` 只数顶层 jar，`configFiles` 递归统计。
+
+## 同步规则
+
+目录规则的生效顺序：`data_dir/meta.json` 的 `dirRules` 存在时整体替换 `config.json` 的 `dirs`，否则用 `config.json` 的 `dirs`。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/dirs/rules` | 读当前规则 |
+| POST | `/api/dirs/rules/validate` | 只校验，不保存 |
+| PUT | `/api/dirs/rules` | 保存规则 |
+| POST | `/api/dirs/rules/reset` | 清空覆盖，回到配置文件 |
+| POST | `/api/dirs/rules/preset` | 取或套用整合包模板 |
+| GET | `/api/dirs` | 各目录的文件数与占用 |
+| GET | `/api/tree?dir=` | 列某个目录的文件 |
+| POST | `/api/dirs/upload` | 上传文件到指定目录 |
+| DELETE | `/api/dirs/file?path=` | 删文件，进回收站 |
+
+### 规则对象
+
+| 字段 | 必填 | 取值 | 说明 |
+| --- | --- | --- | --- |
+| `path` | 是 | 相对路径 | 不含 `..`，不以 `/` 或盘符开头 |
+| `tier` | 是 | `authoritative` / `union` | — |
+| `owner` | 是 | `both` / `client` / `server` | `server` 的并集层不接收上交 |
+| `mode` | 是 | `mirror` / `union` / `line-union` | — |
+| `perAccount` | 否 | 布尔 | 按账号分存 |
+| `linePrefix` | 否 | 字符串 | `line-union` 的行前缀，如 `key_` |
+| `keyStyle` | 否 | `prefix` / `option` | 取键方式 |
+| `exclude` | 否 | 字符串数组 | glob，如 `**/*.disabled` |
+| `syncAdds` | 否 | 布尔，默认 `true` | 「同步到实例」时是否允许新增 |
+| `syncRemoves` | 否 | 布尔，默认 `true` | 「同步到实例」时是否允许删除 |
+| `topLevelOnly` | 否 | 布尔，默认 `false` | 只比较顶层文件 |
+
+`mode=line-union` 且 `keyStyle=prefix` 时 `linePrefix` 必填。
+
+### GET /api/dirs/rules
+
+```json
+{
+  "rules": [{"path": "mods", "tier": "authoritative", "owner": "both", "mode": "mirror"}],
+  "fromConfig": [{"path": "mods", "tier": "authoritative", "owner": "both", "mode": "mirror"}],
+  "overridden": true,
+  "presets": [{"id": "gtnh", "name": "GTNH", "description": "GTNH 1.7.10 Forge"}]
+}
+```
+
+`fromConfig` 是配置文件里的原始规则，`overridden` 表示当前是否被管理台覆盖。
+
+### POST /api/dirs/rules/validate
+
+请求体 `{"rules":[…]}`，返回：
+
+```json
+{"ok": true, "errors": [], "warnings": ["仓库里还没有「kubejs」这个目录（同步时会自动跳过）"], "rules": [ … ]}
+```
+
+`ok` 为 false 时 `errors` 给逐条原因。校验规则：
+
+- `path` 不能为空，不能含 `..`，不能是绝对路径或带盘符。
+- `path` 不能重复。
+- `tier` / `owner` / `mode` / `keyStyle` 只能是上表列举的取值。
+- `mode=line-union` 且 `keyStyle=prefix` 时空 `linePrefix` 视为错误。
+- `exclude` 必须是字符串数组。
+
+警告不影响保存，包括目录不存在、两条规则路径重叠、`owner=server` 放在并集层。
+
+### PUT /api/dirs/rules
+
+请求体 `{"rules":[…]}`。传 `null` 表示清空覆盖，回到 `config.json` 的规则。
+
+成功返回 `{"ok":true,"rules":[…],"warnings":[…],"overridden":true}`。有错返回 400 `{"error":"规则有问题","errors":[…]}`。
+
+保存后立即生效，不需要重启服务端。已存在的账号目录不会被回填，只有切换单个文件的策略时才会铺底。
+
+### POST /api/dirs/rules/reset
+
+无请求体，返回 `{"ok":true,"rules":[…],"overridden":false}`。
+
+### POST /api/dirs/rules/preset
+
+请求体 `{"id":"gtnh","apply":true}`。`apply` 缺省为 true，套用模板并写入规则；显式传 `false` 时只返回模板内容，不改动现有规则。
+
+两种情况下都会把模板里的 `pack` 写入整合包信息。
+
+成功返回 `{"ok":true,"preset":{"id":"gtnh","name":"GTNH"},"rules":[…],"pack":{…}}`。未知 id 返回 404 `{"error":"没有这个模板"}`。
+
+模板只提供规则，不检查目录是否真的存在。
+
+### GET /api/dirs
+
+```json
+{
+  "dirs": [
+    {"path": "mods", "tier": "authoritative", "owner": "both", "mode": "mirror",
+     "perAccount": false, "linePrefix": "", "keyStyle": "", "fileCount": 231, "bytes": 524288000}
+  ]
+}
+```
+
+### GET /api/tree?dir=mods
+
+```json
+{
+  "dir": "mods",
+  "entries": [{"path": "mods/AAA-1.0.jar", "name": "AAA-1.0.jar", "size": 123456, "mtime": "2026-11-13T10:00:00.000Z", "sha256": "…"}]
+}
+```
+
+`sha256` 只对 8 MiB 以内的文件计算，超过时为空串。
+
+缺 `dir` 返回 400 `缺 dir`；不在同步目录里返回 400 `不在同步目录里`；非法路径返回 400 `非法目录`。
+
+### POST /api/dirs/upload
+
+`multipart/form-data`，字段 `dir`（目标目录）、`subdir`（可选，子目录）、`file`（文件本体）。
+
+成功返回 `{"ok":true,"path":"mods/sub/文件名"}`。
+
+### DELETE /api/dirs/file?path=mods/x.jar
+
+成功返回 `{"ok":true,"recycleId":"…"}`。文件进回收站，可从回收站恢复。
 
 ## Mods
 
-| 方法 | 路径 | 请求 | 回应 |
-|---|---|---|---|
-| GET | `/api/mods` | `?q=&type=` | `{"items":[ item ]}` |
-| PATCH | `/api/mods/:file` | `{"name"?,"desc"?,"type"?}` | `{"item": item}` |
-| DELETE | `/api/mods/:file` | — | `{"ok":true,"recycleId":"..."}` |
-| POST | `/api/mods/upload` | multipart: `file`(必), `name?`, `desc?`, `type?` | `{"item": item, "detected":{"name":..,"desc":..}}` |
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/mods?q=&type=` | 列表，可按名字搜索、按类型过滤 |
+| PATCH | `/api/mods/:file` | 改名字、描述、类型 |
+| DELETE | `/api/mods/:file` | 删除，进回收站 |
+| POST | `/api/mods/upload` | 上传 jar |
+| GET | `/api/mods/client-only` | 读纯客户端 mod 名单 |
 
-`item` = `{"file":"AAA-1.0.jar","dir":"mods","name":"...","desc":"...","type":"both|server|client","size":N,"sha256":"...","mtime":"ISO","uploadedAt":"ISO","hasHistory":true}`
+### mod 对象
 
-- 类型三档：`both`(两边都要,默认) / `server`(服务端也要) / `client`(只有客户端)。
-- 上传不填 name/desc 时，后端尽力从 jar 里读（fabric.mod.json → mcmod.info → META-INF/MANIFEST.MF）。
-- 「28 个纯客户端 mod」预置在服务端配置里，命中即默认 `type=client`。
+```json
+{
+  "file": "AAA-1.0.jar",
+  "dir": "mods",
+  "name": "AAA",
+  "desc": "",
+  "type": "both",
+  "size": 123456,
+  "sha256": "…",
+  "mtime": "2026-11-13T10:00:00.000Z",
+  "uploadedAt": "2026-11-13T10:00:00.000Z",
+  "hasHistory": false
+}
+```
 
-## 其它目录
+`type` 取值 `both` / `server` / `client`。`client` 的 mod 不会同步到服务端实例。
 
-| 方法 | 路径 | 请求 | 回应 |
-|---|---|---|---|
-| GET | `/api/dirs` | — | `{"dirs":[{"path":"resourcepacks","tier":"authoritative","owner":"both","mode":"mirror","fileCount":N,"bytes":N}]}` |
-| GET | `/api/tree` | `?dir=<dir>` | `{"dir":"...","entries":[{"path":"repo-相对路径","name":"x.png","size":N,"mtime":"ISO","sha256":"..."}]}` |
-| POST | `/api/dirs/upload` | multipart: `dir`, `file`, `subdir?` | `{"ok":true,"path":"..."} ` |
-| DELETE | `/api/dirs/file` | `?path=<repo相对路径>` | `{"ok":true,"recycleId":"..."}` |
+`sha256` 只对 32 MiB 以内的 jar 计算，超过时为空串。
 
-## Config 在线编辑
+### PATCH /api/mods/:file
 
-| 方法 | 路径 | 请求 | 回应 |
-|---|---|---|---|
-| GET | `/api/config/tree` | `?path=<仓库相对目录，可省>` | `{"path":"config/gtnh","entries":[{"path":"config/gtnh/x.cfg","name":"x.cfg","isDir":false,"size":N,"mtime":"ISO","strategy":"shared|union|line-union","strategyInherited":false,"linePrefix":"","keyStyle":"prefix|option"},{"path":"config/gtnh/sub","name":"sub","isDir":true,"size":0,"mtime":null,"strategy":"union","strategyInherited":true}]}` |
-| GET | `/api/config/file` | `?path=config/x.cfg` | `{"path":..,"content":"...","size":N,"mtime":..,"binary":false}` |
-| PUT | `/api/config/file` | `{"path":"config/x.cfg","content":"...","note"?}` | `{"ok":true,"historyId":"..."}` |
-| GET | `/api/config/strategy` | — | `{"overrides":[{"path":"config/Waila.cfg","mode":"line-union","linePrefix":"","keyStyle":"option"}],"dirs":[...生效的目录规则...],"overridableDirs":["mods","config","resourcepacks","scripts"]}` |
-| PUT | `/api/config/strategy` | `{"path":"config/Waila.cfg","mode":"shared|union|line-union","linePrefix"?,"keyStyle"?}` | `{"ok":true,"overrides":[...],"dirs":[...],"seeded":{"profiles":["Fgod"],"files":2},"removed":{...}|null}` |
+```json
+{"name": "AAA", "desc": "说明", "type": "both"}
+```
 
-- **目录树按目录懒加载**：不带 `path` 只返回各 config 目录**顶层**的直接子项；带 `path` 返回该目录的**直接子项**（不递归）。前端点开一级才拉一级——config 全量 1.5 万文件，一次递归读全树要几十秒。
-  - `isDir=true` 的项可以再带 `path` 展开；目录不给 `mtime`（列表时不做 stat，省上万次系统调用）。
-  - 目录排序：目录在前、再按名字。
-  - 出错：400（`path` 不在 config 目录下 / 不是目录 / 非法路径）、404（没有这个目录）。
-- 只允许改 `config/` 下的文本文件（含 service config 目录，见配置里的 `config_dirs`）。
-- 保存前自动留旧版（进历史）；二进制/超大文件（>2MB）返回 `binary:true` 只读。
+`name` 上限 200 字符，`desc` 上限 1000 字符。返回 `{"item":{…}}`。
 
-### config 同步策略（全服统一 / 每人一份 / 按项合并）
+### POST /api/mods/upload
 
-- **`shared`（默认，保持现状）**：不写 override，就是 `config.json` 里那条 `authoritative`+`mirror` 规则→服务端唯一真相，客户端改了会被覆盖回去。
-- **`union`（每人一份）**：给该路径生成一条 `union`+`perAccount` 规则，落到 `profiles/<档案>/<路径>`；各档案各存一份、互不覆盖（客户端本地多出来的文件只跳过不删，退出时上交）。目录和单个文件都可以。
-- **`line-union`（按项合并）**：**只能给单个文件**用。服务端按行取键合并，落到 `profiles/<档案>/<目录>/<名>.key.txt`；客户端把服务端那几行合并进本地文件（别的行原样不动）。
-  - `keyStyle=option`（默认）：行以 `linePrefix` 开头时，键 = **第一个 `=` 之前**那段（没有 `=` 才退回 `:` 之前）——适合 Forge 的 `B:名=值` 和普通 `名=值`；`linePrefix` 留空 = 不限行首。
-  - `keyStyle=prefix`：行以 `linePrefix` 开头时，键 = 第一个 `:` 或 `=` 之前那段（现状 `options.txt` 的 `key_`）；此风格**必须给 linePrefix**。
-  - 取键前先去行首空白（Forge 的 cfg 选项是缩进的）；服务端 `core.ts` 的 `keyOf` 与 agent 的 `OptionsKeyMerger.keyName` 必须保持同一套规则。
-- **生效与落点**：父规则自动把被覆盖的下层写进 `exclude`（`<path>/**`，单文件则排除该文件本身；基准是仓库相对路径），避免同一批文件在清单里出现两次。策略存在管理台数据仓（`meta.json` 的 `strategies`），改完立即 `invalidateManifest()`，不用重启。
-- **切换时铺底**：切到 `union`/`line-union` 时，按**切换前那份全服统一内容**给每个已有档案目录写一份初始副本（`union` 整份复制、`line-union` 抽键行）；只补缺、不覆盖已有文件。改回 `shared` 时 `profiles/` 下的副本留着不删（对同步无影响）。
-- **限制**：不允许嵌套（一条路径的上级或下级已设策略就报 400，上层那条说了算）；顶层目录本身（如 `config`）不能设——只能给它的下层路径设；非「全服统一」类目录（如 `custom`/`serverutilities` 这种 pack 自己管的）不参与。
+`multipart/form-data`，字段 `file`。只接受 `.jar`，其它扩展名返回 400 `{"error":"mods 只收 .jar"}`。
 
+返回 `{"item":{…},"detected":{"name":"AAA","desc":"…","source":"mcmod.info"}}`。`detected` 是从 jar 里读出的元数据，失败时为空。
 
-## 回收站
+### GET /api/mods/client-only
 
-| 方法 | 路径 | 请求 | 回应 |
-|---|---|---|---|
-| GET | `/api/recycle` | — | `{"items":[{"id":..,"path":..,"kind":"mod|file","size":N,"deletedAt":..,"deletedBy":..,"note":..}],"settings":{"keepDays":30,"keepBytes":2147483648,"usedBytes":N}}` |
-| POST | `/api/recycle/:id/restore` | — | `{"ok":true,"path":..}` |
-| DELETE | `/api/recycle/:id` | — | `{"ok":true}` |
-| POST | `/api/recycle/purge` | — | `{"ok":true,"removed":N}` |
-| PUT | `/api/recycle/settings` | `{"keepDays":N,"keepBytes":N}` | `{"settings":{...}}` |
+```json
+{"list": ["journeymap-1.7.10.jar"], "count": 1}
+```
 
-## 版本历史
+名单来自 `admin.client_only_mods`。
 
-| 方法 | 路径 | 请求 | 回应 |
-|---|---|---|---|
-| GET | `/api/history` | `?path=<repo相对>` | `{"items":[{"id":..,"path":..,"version":N,"size":N,"savedAt":..,"savedBy":..,"note":..}]}` |
-| GET | `/api/history/:id/content` | — | 原文件字节（用于对比/预览） |
-| POST | `/api/history/:id/restore` | — | `{"ok":true,"path":..}` |
+## Config
 
-## 清单刷新 / 同步到 MC 服务端 / 实例
+只允许操作 `admin.config_dirs` 里列出的目录，默认是 `config`。
 
-| 方法 | 路径 | 请求 | 回应 |
-|---|---|---|---|
-| POST | `/api/manifest/refresh` | — | `{"ok":true,"version":N}` |
-| GET | `/api/sync/preview` | — | `{"target":{...},"adds":[...],"updates":[...],"removes":[...],"unchanged":N,"configSkippedAdds":[...],"configSkippedRemoves":[...]}` |
-| POST | `/api/sync/apply` | — | `{"ok":true,"added":N,"updated":N,"removed":N,"version":N}` |
-| GET | `/api/instance/status` | — | `{"running":true,"instance":"...","mcVersion":"..."}` |
-| POST | `/api/instance/restart` | — | `{"ok":true,"message":"..."}` |
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/config/tree?path=` | 列目录，懒加载 |
+| GET | `/api/config/file?path=` | 读文件 |
+| PUT | `/api/config/file` | 写文件，自动留历史 |
+| GET | `/api/config/strategy` | 读单文件策略覆盖 |
+| PUT | `/api/config/strategy` | 设或清单文件策略 |
 
-- `sync/apply` 处理「两边都要 + 服务端也要」的 mod（新增/覆盖/删除），以及 `config/` 里**两边都有的文件**（只覆盖，不新增不删除）。
-- 仓库 `config/` 是客户端全量（上万文件），服务端 `config/` 是它的子集 + 若干服务端专属文件；所以 config 不整树镜像：服务端没有的进 `configSkippedAdds`（不推），服务端独有的进 `configSkippedRemoves`（不动）。
-- 被覆盖/删除的实例文件先留底（`mcs-backup/`）。
+### GET /api/config/tree?path=config
 
-### 重启按钮怎么接 MCSManager
+不带 `path` 时只列顶层目录。返回：
 
-`instance/*` 走 MCSManager **面板**的 API（不是 daemon 的端口）：
+```json
+{
+  "path": "config",
+  "entries": [
+    {"path": "config/aaa", "name": "aaa", "isDir": true, "size": 0, "mtime": null,
+     "strategy": "shared", "strategyInherited": false, "linePrefix": "", "keyStyle": "",
+     "canSetStrategy": false},
+    {"path": "config/aaa.cfg", "name": "aaa.cfg", "isDir": false, "size": 2048,
+     "mtime": "2026-11-13T10:00:00.000Z", "strategy": "union", "strategyInherited": true,
+     "linePrefix": "", "keyStyle": "", "canSetStrategy": true}
+  ]
+}
+```
 
-1. 面板里开 API 接口（系统配置 `enableApiKey` = true），给账号生成一把 API Key；
-2. 配置里填 `mcs.baseUrl` = 面板地址（如 `http://127.0.0.1`）、`mcs.apiKey` = 那把 Key、`mcs.daemonId` = 节点 ID、`mcs.instanceUuid` = 实例 ID。
+`strategy` 取值 `shared` / `union` / `line-union`。`strategyInherited` 为 true 表示这一级没单独设，跟着上层走。
 
-实现要求（少一个就 403）：`apikey` **必须走 URL 查询参数**，并且请求头必须带
-`X-Requested-With: XMLHttpRequest` 和 `Content-Type: application/json; charset=utf-8`。
-成功返回 `{"status":200,"data":true}`；失败时 `data` 是个中文错误串——**别拿 `data` 非空当成功**，只认 `status===200`。
+`canSetStrategy` 为 false 表示这条不能设策略：目录本身、或者不在可设范围内。
 
-## Agent 包
+错误：400 `只允许看 config 目录`、400 `非法路径`、400 `不是目录`、404 `没有这个目录`。
 
-| 方法 | 路径 | 请求 | 回应 |
-|---|---|---|---|
-| GET | `/api/agent` | — | `{"latest":{"version":"0.3.0","sha256":..,"size":N,"uploadedAt":..},"clients":[{"machine":"..","profile":"..","agentVersion":"..","lastSeen":..}]}` |
-| POST | `/api/agent/upload` | multipart: `file`(jar), `version` | `{"ok":true,"latest":{...}}` |
-| GET | `/api/agent/download` | — | 最新 agent jar 原始字节 |
+### GET /api/config/file?path=config/aaa.cfg
 
-客户端版本上报：agent 每次 `/manifest` 请求带 `X-Agent-Version` 头 + `?machine=<主机名>`，服务端记下（内存 + 落盘）。
+```json
+{"path": "config/aaa.cfg", "content": "…", "size": 2048, "mtime": "2026-11-13T10:00:00.000Z", "binary": false}
+```
 
-对外两个公开端点（自更新壳用，不走登录）：`GET /agent/version` → `{version,sha256,size,uploadedAt}`；`GET /agent/latest.jar` → jar 字节。
-管理台的「上传并发布」= `POST /api/agent/upload`，**传上去就是对所有客户端发布**（它们下次启动按 sha256 自己换）。
+超过 2 MiB 或判定为二进制时 `content` 为空，并带 `tooLarge: true` 或 `binary: true`。
 
-## 静态与健康
+### PUT /api/config/file
 
-- `GET /health`、`GET /manifest`、`GET /f/*`、`POST /submit` = 客户端同步接口（协议 2，见 ARCHITECTURE.md）。
-- 管理台前端构建产物由本服务在 `/` 下发（SPA，未命中路径回退 index.html）。
+```json
+{"path": "config/aaa.cfg", "content": "…", "note": "改了个参数"}
+```
+
+成功返回 `{"ok":true,"historyId":"…"}`。覆盖前的内容进历史，可在 Config 页查看和恢复。
+
+内容超过 2 MiB 返回 413 `{"error":"内容太大（上限 2 MB）"}`。
+
+### GET /api/config/strategy
+
+```json
+{
+  "overrides": [{"path": "config/aaa.cfg", "mode": "union", "linePrefix": "", "keyStyle": ""}],
+  "dirs": [ … ],
+  "overridableDirs": ["config"]
+}
+```
+
+`dirs` 是叠加覆盖后的生效规则。
+
+### PUT /api/config/strategy
+
+```json
+{"path": "config/aaa.cfg", "mode": "line-union", "linePrefix": "key_", "keyStyle": "prefix"}
+```
+
+`mode` 取 `shared` 时表示清除该文件的覆盖。
+
+约束：只能给 `authoritative` + `mirror` + 非 `perAccount` 目录**下面**的文件或目录设策略，顶层目录本身不能设；同一分支不允许嵌套两层策略。
+
+成功返回 `{"ok":true,"overrides":[…],"dirs":[…],"seeded":{"profiles":1,"files":0},"removed":[]}`。
+
+`seeded` 表示切换策略时给已有账号目录铺底的份数。
+
+错误：400 `mode 只能是 shared / union / line-union`、400 `「按键行」取键方式必须填行前缀（例如 key_）`、404 `仓库里没有「xxx」`。
+
+## 回收站与历史
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/recycle` | 列表与配额设置 |
+| POST | `/api/recycle/:id/restore` | 恢复 |
+| DELETE | `/api/recycle/:id` | 彻底删除 |
+| POST | `/api/recycle/purge` | 清空 |
+| PUT | `/api/recycle/settings` | 改配额 |
+| GET | `/api/history?path=` | 某文件的历史版本 |
+| GET | `/api/history/:id/content` | 取历史版本内容 |
+| POST | `/api/history/:id/restore` | 恢复到该版本 |
+
+### GET /api/recycle
+
+```json
+{
+  "items": [{"id":"…","path":"mods/x.jar","kind":"mod","size":123456,
+             "deletedAt":"2026-11-13T10:00:00.000Z","deletedBy":"admin","note":""}],
+  "settings": {"recycleKeepDays":30,"recycleKeepBytes":2147483648,
+               "historyKeepDays":30,"historyKeepBytes":2147483648,"usedBytes":1048576}
+}
+```
+
+`kind` 取值 `mod` / `file`。回收站与版本历史分别有天数与容量两道上限，超出的按时间淘汰。
+
+### POST /api/recycle/:id/restore
+
+成功返回 `{"ok":true,"path":"mods/x.jar"}`。原路径已有同名文件时会被历史覆盖一次。找不到返回 404 `{"error":"找不到或已失效"}`。
+
+### PUT /api/recycle/settings
+
+```json
+{"recycleKeepDays": 30, "recycleKeepBytes": 2147483648,
+ "historyKeepDays": 30, "historyKeepBytes": 2147483648}
+```
+
+为兼容旧调用，`keepDays` / `keepBytes` 会被当作 `recycleKeepDays` / `recycleKeepBytes` 读取。返回体与 `GET /api/recycle` 相同。
+
+### GET /api/history?path=config/aaa.cfg
+
+```json
+{"items": [{"id":"…","path":"config/aaa.cfg","version":3,"size":2048,
+            "savedAt":"2026-11-13T10:00:00.000Z","savedBy":"admin","note":"改了个参数"}]}
+```
+
+### GET /api/history/:id/content
+
+直接返回文件字节，`Content-Type: application/octet-stream`，`Content-Disposition: attachment` 带原始文件名。找不到返回 404。
+
+### POST /api/history/:id/restore
+
+成功返回 `{"ok":true,"path":"config/aaa.cfg"}`。
+
+## 清单、同步与实例
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/manifest/refresh` | 强制重建清单 |
+| GET | `/api/sync/preview` | 与实例的差异清单 |
+| POST | `/api/sync/apply` | 执行同步 |
+| GET | `/api/instance/status` | 实例状态 |
+| POST | `/api/instance/restart` | 重启实例 |
+
+### POST /api/manifest/refresh
+
+清缓存并重扫，返回 `{"ok":true,"version":42}`。版本号变了下游客户端会重新取清单。
+
+### GET /api/sync/preview
+
+未配置实例时返回：
+
+```json
+{"configured": false, "instanceRoot": "", "dirs": [],
+ "totals": {"adds": 0, "updates": 0, "removes": 0, "unchanged": 0},
+ "adds": [], "updates": [], "removes": [], "skippedAdds": [], "skippedRemoves": []}
+```
+
+已配置时 `configured` 为 true，`dirs` 是每条规则的明细：
+
+```json
+{
+  "configured": true,
+  "instanceRoot": "/mcs-instance",
+  "dirs": [
+    {"path": "mods", "target": "/mcs-instance/mods", "synced": true,
+     "adds": ["AAA-1.0.jar"], "updates": [], "removes": ["旧.jar"],
+     "unchanged": 230, "skippedAdds": [], "skippedRemoves": [],
+     "note": ""}
+  ],
+  "totals": {"adds": 1, "updates": 0, "removes": 1, "unchanged": 230},
+  "adds": ["mods/AAA-1.0.jar"],
+  "updates": [],
+  "removes": ["mods/旧.jar"],
+  "skippedAdds": [],
+  "skippedRemoves": []
+}
+```
+
+`totals` 与四个顶层数组是给界面直接用的汇总，路径都带目录前缀。
+
+`skippedAdds` 对应 `syncAdds:false`：实例上没有的文件不新增。`skippedRemoves` 对应 `syncRemoves:false`：实例上独有的文件不删。
+
+只有 `tier=authoritative` + `mode=mirror` + `owner` 不是 `client` + 非 `perAccount` 的规则参与同步。`mods` 目录里类型为 `client` 的 jar 跳过。
+
+### POST /api/sync/apply
+
+无请求体，内部重新取一次差异再执行。
+
+成功返回 `{"ok":true,"added":3,"updated":2,"removed":1,"failed":[],"version":42}`。
+
+有失败时返回 `{"ok":false,…,"failed":[{"path":"mods/x.jar","error":"…"}],"rolledBack":true}`：只要有一条失败就立即停止，已改动的按备份回滚。`failed` 非空返回 500，为空返回 400。
+
+覆盖与删除前，旧内容备份到 `data_dir/mcs-backup/`。
+
+### GET /api/instance/status
+
+```json
+{"running": true, "configured": true, "panelConfigured": true,
+ "instanceRoot": "/mcs-instance", "raw": { … }}
+```
+
+`configured` 表示实例目录已配置，`panelConfigured` 表示面板 API 已配置。`raw` 是面板返回的原始 JSON，未配置时为 null。
+
+### POST /api/instance/restart
+
+成功返回 `{"ok":true,"message":"实例已重启并回到运行状态","confirmed":true}`。
+
+下发成功但 45 秒内没等到实例恢复运行时，`ok` 仍为 true，`confirmed` 为 false，`message` 说明需要到面板确认。
+
+面板返回非 200 时返回 `{"ok":false,"message":"重启失败：<面板给的中文错误>"}`。此时 `message` 是错误说明，不要当成功回执。
+
+## Agent 包与客户端
+
+| 方法 | 路径 | 认证 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/agent/version` | 无 | 最新包元信息 |
+| GET | `/api/agent/latest.jar` | 无 | 最新包字节 |
+| GET | `/api/agent/prelaunch?os=&serverUrl=` | 无 | 预启动脚本 |
+| GET | `/api/agent/install?os=&serverUrl=` | 无 | 安装脚本 |
+| GET | `/api/agent` | 需要 | 最新包与客户端列表 |
+| GET | `/api/agent/clients` | 需要 | 客户端列表 |
+| DELETE | `/api/agent/clients/:machine` | 需要 | 删一台机器的记录 |
+| POST | `/api/agent/upload` | 需要 | 上传新包 |
+| GET | `/api/agent/download` | 需要 | 下载当前包 |
+
+### GET /api/agent/version
+
+```json
+{
+  "version": "0.4.0",
+  "sha256": "…",
+  "size": 103104,
+  "uploadedAt": "2026-11-14T01:00:00.000Z",
+  "url": "/agent/latest.jar",
+  "prelaunch": "/api/agent/prelaunch"
+}
+```
+
+还没有上传过包时返回 404 `{"error":"还没有发布 agent 包"}`。引导壳与 `doctor` 都靠这个接口判断是否有新版。
+
+### GET /api/agent/prelaunch?os=windows
+
+返回 `text/plain; charset=utf-8`，`Content-Disposition: inline`。`os` 取 `windows` 或 `linux`，其它值按 Linux 处理。
+
+`serverUrl` 可选，缺省时按 `X-Forwarded-Proto` / `X-Forwarded-Host` / `Host` 拼出当前服务地址。
+
+脚本内容保证永远以 0 退出，同步失败不影响游戏启动。
+
+### GET /api/agent/install?os=windows
+
+同样返回 `text/plain`。内容是把这个服务地址、令牌与配置一起装好的一次性命令，可直接粘进 PowerShell 或 bash。
+
+### GET /api/agent
+
+```json
+{
+  "latest": {"version":"0.4.0","sha256":"…","size":103104,"uploadedAt":"2026-11-14T01:00:00.000Z"},
+  "clients": [
+    {"machine":"DESKTOP-ABC","profile":"Fgod","agentVersion":"0.4.0",
+     "lastSeen":"2026-11-14T01:30:00.000Z","platform":"win32","packName":"GTNH 2.9.0","outdated":false}
+  ]
+}
+```
+
+`latest` 未上传过时为 null。`outdated` 由当前最新版本实时比较得出，不存在库里。
+
+客户端信息来自客户端拉清单时带的请求头：
+
+```
+x-agent-version: 0.4.0
+x-agent-machine: DESKTOP-ABC
+x-agent-platform: win32
+x-agent-pack: GTNH 2.9.0
+```
+
+### DELETE /api/agent/clients/:machine
+
+成功返回 `{"ok":true}`。没有这台机器的记录返回 404 `{"error":"没有这台机器的记录"}`。
+
+### POST /api/agent/upload
+
+`multipart/form-data`，字段 `file` 与 `version`。
+
+返回 `{"ok":true,"latest":{…}}`。上传成功后客户端下次拉清单会看到新版本号。
+
+### GET /api/agent/download
+
+返回 jar 字节，附件名固定为 `gtnh-sync-agent.jar`。
+
+## 上传与体积限制
+
+| 项 | 上限 |
+| --- | --- |
+| 单次上传文件 | 512 MiB |
+| 单次 multipart 文件数 | 1 |
+| 单次 multipart 字段数 | 20 |
+| config 文件在线编辑 | 2 MiB |
+| 客户端上交请求体 | 1 GiB（解压后 4 GiB） |

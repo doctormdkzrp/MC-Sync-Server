@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: server (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: packages/server/package-lock.json
+      - name: 安装依赖
+        working-directory: packages/server
+        run: npm ci
+      - name: 类型检查与编译
+        working-directory: packages/server
+        run: npm run build
+      - name: 单元测试
+        working-directory: packages/server
+        run: npm test
+
+  web:
+    name: web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: packages/web/package-lock.json
+      - name: 安装依赖
+        working-directory: packages/web
+        run: npm ci
+      - name: 类型检查
+        working-directory: packages/web
+        run: npm run type-check
+      - name: 构建
+        working-directory: packages/web
+        run: npm run build
+
+  agent:
+    name: agent (jdk 17)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      # 依赖 packages/agent/gradlew 与 gradle/wrapper/gradle-wrapper.jar 已提交
+      - name: 测试与打包 agent
+        working-directory: packages/agent
+        run: ./gradlew test build
+      - name: 测试与打包 agent-bootstrap
+        working-directory: packages/agent-bootstrap
+        run: ./gradlew test build
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-jars
+          path: |
+            packages/agent/build/libs/*.jar
+            packages/agent-bootstrap/build/libs/*.jar
+          if-no-files-found: warn
