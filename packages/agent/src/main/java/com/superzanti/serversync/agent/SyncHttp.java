@@ -18,7 +18,7 @@ import java.nio.file.Path;
  * want to gamble on.
  */
 public class SyncHttp {
-    /** docs/API-V2.md §2.3 约定的 agent 上报头。 */
+    /** agent 上报头，服务端按这几个字段记录机器版本。 */
     static final String HEADER_VERSION = "x-agent-version";
     static final String HEADER_MACHINE = "x-agent-machine";
     static final String HEADER_PLATFORM = "x-agent-platform";
@@ -111,7 +111,7 @@ public class SyncHttp {
     }
 
     /**
-     * GET /api/agent/version（docs/API-V2.md §2.3，无需鉴权）。
+     * GET /api/agent/version（无需鉴权）。
      * 返回响应体原文，失败返回 null；给 {@code doctor} 检查「服务端认的 agent 版本」用。
      */
     public String fetchAgentVersion() {

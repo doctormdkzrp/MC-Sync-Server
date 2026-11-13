@@ -1,4 +1,4 @@
-// 与 docs/API-V2.md 一一对应的接口形状。字段名/路径以契约为准，不改。
+// 与管理台接口一一对应的形状，权威定义见 docs/ADMIN_API.md。
 
 export type ModType = 'both' | 'server' | 'client'
 /** mtime / uploadedAt / savedAt 等时间戳：兼容 ISO 字符串或秒/毫秒数 */
@@ -168,7 +168,7 @@ export interface DirRule {
   keyStyle?: KeyStyle
   exclude?: string[]
   localPath?: string
-  /** 后端会保留的三个额外开关（契约里没有，但会存） */
+  /** 后端会保留的三个额外开关（接口文档里没有单列，但会存） */
   syncAdds?: boolean
   syncRemoves?: boolean
   topLevelOnly?: boolean

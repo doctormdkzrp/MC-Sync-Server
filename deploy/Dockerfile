@@ -12,7 +12,7 @@
 #   /repo          权威库（文件柜）
 #   /mcs-instance  MCSManager 实例目录
 #   /app/dist      服务端编译产物
-#   /app/web       管理台前端（契约 §6 的落点）
+#   /app/web       管理台前端（resolveWebDist 的候选路径之一）
 #
 # 关键顺序（踩过的坑）：
 #   1. 先 COPY package.json + package-lock.json，再 npm ci，最后才 COPY 源码；
@@ -59,7 +59,7 @@ ENV NODE_ENV=production \
     TZ=Asia/Shanghai \
     MCSYNC_CONFIG=/config/config.json
 
-# uid 10001 非 root 运行（契约 §6）
+# uid 10001 非 root 运行
 RUN groupadd --gid 10001 mcsync \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /bin/false mcsync
 
@@ -69,7 +69,7 @@ COPY --from=server-prod-deps /src/packages/server/node_modules ./node_modules
 COPY --from=server-build /src/packages/server/dist ./dist
 COPY --from=server-build /src/packages/server/package.json ./package.json
 COPY --from=server-build /src/packages/server/package-lock.json ./package-lock.json
-# 管理台前端：契约 §6 要求落在 /app/web
+# 管理台前端：落在 /app/web，resolveWebDist 会优先命中这里
 COPY --from=web-build /src/packages/web/dist ./web
 
 # 不写 web_dist 时的自动推导（config.ts:resolveWebDist）会先试 <dist>/../../web/dist，

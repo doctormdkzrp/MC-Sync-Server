@@ -33,13 +33,13 @@
 
   "admin": {
     "enabled": true,
-    "_comment_token_file": "由 scripts/install-server.sh 生成随机口令并写入该文件；两者都留空时服务端应首次启动随机生成并打印（契约 §3.8）。",
+    "_comment_token_file": "由 scripts/install-server.sh 生成随机口令并写入该文件；两者都留空时服务端首次启动随机生成并打印一次。",
     "token": "",
     "token_file": "/etc/mc-sync/admin.token",
     "data_dir": "/var/lib/mc-sync/admin",
     "config_dirs": ["config"],
 
-    "_comment_web_dist": "裸机部署不写本字段：服务端默认推导 = <server/dist>/../../web/dist = /opt/mc-sync/web/dist，install-server.sh 就把前端产物装到那里。千万不要写成空字符串 \"\"——当前服务端用 ?? 判断，空串不会回退到默认推导，会导致整站 404（契约 §6 要求把空串当未设置，该修复由服务端代码负责）。",
+    "_comment_web_dist": "裸机部署不用写本字段：服务端默认推导为 <server/dist>/../../web/dist，install-server.sh 就把前端产物装到那里。要改位置再显式填。",
 
     "client_only_mods": [
       "angelica",

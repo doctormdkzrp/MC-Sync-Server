@@ -26,7 +26,7 @@ services:
       - "${MCSYNC_BIND_ADDR:-127.0.0.1}:${MCSYNC_PORT:-38080}:38080"
     environment:
       TZ: ${TZ:-Asia/Shanghai}
-      # config.ts:applyEnvOverrides 已实现的覆盖入口（契约 §6）。
+      # config.ts:applyEnvOverrides 认识的覆盖入口。
       # 注意 MCSYNC_DATA_DIR 若设置会顶掉 config.json 里的 admin.data_dir，
       # 这里故意不设，让配置文件的 /data/admin 生效。
       MCSYNC_CONFIG: /config/config.json

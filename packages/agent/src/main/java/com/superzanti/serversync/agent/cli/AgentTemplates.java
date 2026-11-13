@@ -9,9 +9,9 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 
 /**
- * {@code init} 生成的配置模板（对应 docs/API-V2.md §4.2）。
+ * {@code init} 生成的配置模板。
  *
- * <p>默认值偏向 GTNH（整合包标识 GTNH，加载器 Forge 即契约 §4.2 那份忽略清单），
+ * <p>默认值偏向 GTNH（整合包标识 GTNH，加载器 Forge 即默认忽略清单），
  * 因为 GTNH 是第一个支持的整合包。其它整合包用 {@code --pack} / {@code --loader} 覆盖，
  * 或直接手改 JSON——这不是「只有 GTNH 能用」，是「GTNH 开箱即用」。</p>
  *
@@ -33,7 +33,7 @@ public final class AgentTemplates {
         public int downloadThreads = 4;
         public String stateFile = "state.json";
         public String logFile = "agent.log";
-        /** 决定默认忽略 / 保留清单；默认 Forge（契约 §4.2 那份清单）。 */
+        /** 决定默认忽略 / 保留清单；默认 Forge（README 里的默认清单）。 */
         public Loader loader = Loader.FORGE;
 
         public static InitOptions from(CliArgs args) {

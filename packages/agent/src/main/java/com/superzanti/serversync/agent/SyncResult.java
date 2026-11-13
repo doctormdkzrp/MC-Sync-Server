@@ -3,7 +3,7 @@ package com.superzanti.serversync.agent;
 /**
  * 一次同步的结果，供 CLI 换算退出码。
  *
- * <p>退出码约定（docs/API-V2.md §4.1）：0 成功；1 有失败项；2 配置/参数错误；3 连不上服务端。</p>
+ * <p>退出码约定：0 成功；1 有失败项；2 配置/参数错误；3 连不上服务端。</p>
  */
 public final class SyncResult {
     public static final int OK = 0;

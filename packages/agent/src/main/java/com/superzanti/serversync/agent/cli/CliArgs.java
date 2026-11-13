@@ -6,7 +6,7 @@ import java.util.List;
 /**
  * 命令行解析（纯逻辑，不碰文件、不联网，便于单测）。
  *
- * <p>对应 docs/API-V2.md §4.1：
+ * <p>命令行约定：
  * {@code java -jar gtnh-sync-agent.jar <命令> [选项]}，
  * 命令 {@code sync|init|doctor|version}，公共选项 {@code --config}、{@code --dry-run}、{@code --json}。</p>
  *

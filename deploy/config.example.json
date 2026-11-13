@@ -39,10 +39,10 @@
     "data_dir": "/data/admin",
     "config_dirs": ["config"],
 
-    "_comment_web_dist": "显式写成容器内落点 /app/web（镜像里前端就装在这儿）。请不要写成空串：当前服务端代码用 ?? 判断，空串不会回退到默认推导，会让整站 404；契约要求把空串当未设置，该修复由服务端代码负责。",
+    "_comment_web_dist": "容器里显式写 /app/web（镜像里前端就装在这儿）。留空或写空串都可以，服务端会按候选路径自动推导：先看 <server/dist>/../web（即 /app/web），再看 <server/dist>/../../web/dist（裸机布局），取其中有 index.html 的那个。",
     "web_dist": "/app/web",
 
-    "_comment_client_only_mods": "纯客户端 mod 名单：命中即默认 type=client，不参与「同步到服务端」。注意当前实现是对文件名做【整名精确匹配】（store.ts 的 resolveType 用 Set.has），所以只写 'angelica' 这种关键词不会命中 'Angelica-2.10.4.jar'——需要服务端改成前缀/归一化匹配（去掉版本号与 .jar 后比较）才会真正生效。名单按名字排序，含 GTNH 常见纯客户端 mod。",
+    "_comment_client_only_mods": "纯客户端 mod 名单：命中即默认 type=client，不参与「同步到服务端」。匹配时分三步：完整文件名、去扩展名、再去掉版本号（Angelica-2.10.4.jar → angelica），所以写 angelica 就能覆盖带版本号的文件名。名单按名字排序，含 GTNH 与主流现代整合包常见的纯客户端 mod。",
     "client_only_mods": [
       "angelica",
       "archaicfix",

@@ -280,7 +280,8 @@ install_artifacts() {
 
   # 说明文档顺带装一份，方便运维就地查
   [ -f "${REPO_DIR}/README.md" ] && run cp -a "${REPO_DIR}/README.md" "${PREFIX}/README.md"
-  [ -f "${REPO_DIR}/docs/API-V2.md" ] && run cp -a "${REPO_DIR}/docs/API-V2.md" "${PREFIX}/API-V2.md"
+  [ -f "${REPO_DIR}/docs/ADMIN_API.md" ] && run cp -a "${REPO_DIR}/docs/ADMIN_API.md" "${PREFIX}/ADMIN_API.md"
+  [ -f "${REPO_DIR}/docs/ARCHITECTURE.md" ] && run cp -a "${REPO_DIR}/docs/ARCHITECTURE.md" "${PREFIX}/ARCHITECTURE.md"
 
   run chown -R root:root "${PREFIX}/packages"
   [ "${DRY_RUN}" -eq 1 ] || ok "程序文件就位"

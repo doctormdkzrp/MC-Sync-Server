@@ -1,5 +1,5 @@
 // 统一接口封装：fetch + credentials:'include' + 统一错误处理。
-// 路径/字段严格按 docs/API-V2.md。
+// 路径/字段严格按 docs/ADMIN_API.md。
 import type {
   AgentInfo,
   AgentLatest,

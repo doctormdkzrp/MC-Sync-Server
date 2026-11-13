@@ -9,7 +9,7 @@ import java.util.Locale;
  * 模组加载器预设：决定 {@code init} 生成的默认忽略 / 保留清单。
  *
  * <p>为什么需要这个：不同加载器的实例目录里，「不该同步、也不该被当多余文件删掉」的东西
- * 不完全一样。Forge（默认）就是 docs/API-V2.md §4.2 里那份契约清单；Fabric 多了
+ * 不完全一样。Forge（默认）就是 README 里那份默认忽略清单；Fabric 多了
  * {@code .fabric/} 和 {@code *.jar.bak}；原版没有 mods 里的 {@code *.disabled} 概念。
  * 给一套通用清单会漏，给全部又会让玩家以为同步坏了。所以按加载器给合理默认，
  * 玩家仍可手改 JSON 覆盖。</p>
@@ -18,7 +18,7 @@ import java.util.Locale;
  * 不影响服务端清单要求的文件——清单说要有，就必须有。</p>
  */
 public enum Loader {
-    /** 默认。清单严格等于契约 §4.2，GTNH 开箱即用。 */
+    /** 默认。清单等同 README 里的默认忽略清单，GTNH 开箱即用。 */
     FORGE("forge", "Forge", Arrays.asList(
         "**/*.disabled", "**/serversync-*.jar", "**/*.part", "**/*.tmp", "**/*.log")),
 

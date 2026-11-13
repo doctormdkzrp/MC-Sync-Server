@@ -11,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** 加载器预设：默认清单必须覆盖契约 §4.2，且互不相同的部分要真的不同。 */
+/** 加载器预设：默认清单必须覆盖默认忽略清单，且互不相同的部分要真的不同。 */
 public class LoaderTest {
 
     @Test

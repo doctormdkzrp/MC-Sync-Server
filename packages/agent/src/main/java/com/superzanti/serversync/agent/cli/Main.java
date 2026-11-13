@@ -12,7 +12,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 
 /**
- * 命令行入口（docs/API-V2.md §4.1）。
+ * 命令行入口。
  *
  * <p>同一个 jar 两种用法：</p>
  * <ul>
