@@ -25,7 +25,7 @@ public class SyncSessionTest {
     }
 
     @Test
-    @DisplayName("Collects options.txt plus changed and new union files only")
+    @DisplayName("Collects options.txt plus changed, new and empty union files only")
     void collectsChangedAndNewFiles(@TempDir Path instance) throws Exception {
         Path options = write(instance.resolve("options.txt"), "key_attack:key.mouse.left\nfov:0.5\n");
         Path union = instance.resolve("journeymap");
@@ -33,6 +33,8 @@ public class SyncSessionTest {
         Path changed = write(union.resolve("changed.png"), "new-content");
         Path added = write(union.resolve("new.png"), "brand-new");
         Files.createDirectories(union);
+        // 空文件也要交：0 字节是合法内容（占位、被清空的配置），以前被当成"没写完"跳过，
+        // 结果服务端永远收不到、本地也永远不同步。
         Files.write(union.resolve("empty.png"), new byte[0]);
         Files.setLastModifiedTime(union.resolve("empty.png"),
             FileTime.fromMillis(System.currentTimeMillis() - 10_000L));
@@ -56,6 +58,7 @@ public class SyncSessionTest {
         expected.add("options.txt");
         expected.add("journeymap/changed.png");
         expected.add("journeymap/new.png");
+        expected.add("journeymap/empty.png");
         assertEquals(expected, names);
         assertTrue(Files.isRegularFile(options));
     }

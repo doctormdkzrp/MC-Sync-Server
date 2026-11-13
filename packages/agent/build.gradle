@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "com.mcsync"
-version = "0.3.2"
+version = "0.4.0"
 
 repositories {
     mavenCentral()
@@ -14,6 +14,16 @@ java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(17)
     }
+}
+
+// 源码里的中文注释是 UTF-8，而 Windows 中文版 javac 默认按 GBK 读文件。
+// 不显式指定时会刷一屏「不可映射字符」，注释里的个别字节甚至能直接把编译打断。
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = "UTF-8"
+}
+
+tasks.withType(Test).configureEach {
+    systemProperty "file.encoding", "UTF-8"
 }
 
 dependencies {
@@ -42,9 +52,15 @@ shadowJar {
     archiveClassifier = ""
 
     manifest {
+        // CLI 入口（java -jar ... sync|init|doctor|version）；
+        // premain/agentmain 仍指 SyncAgent，所以同一个 jar 既能当命令行工具又能当 javaagent。
+        attributes "Main-Class": "com.superzanti.serversync.agent.cli.Main"
         attributes "Premain-Class": "com.superzanti.serversync.agent.SyncAgent"
         attributes "Agent-Class": "com.superzanti.serversync.agent.SyncAgent"
         attributes "Can-Redefine-Classes": "false"
         attributes "Can-Retransform-Classes": "false"
+        // 让服务端上传 jar 时能直接读出真实版本号（管理台不用手填）。
+        attributes "Implementation-Title": "GTNH ServerSync agent"
+        attributes "Implementation-Version": project.version
     }
 }

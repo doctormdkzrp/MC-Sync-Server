@@ -5,7 +5,7 @@ import com.eclipsesource.json.JsonArray;
 import com.eclipsesource.json.JsonObject;
 import com.eclipsesource.json.JsonValue;
 
-import java.io.Reader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -19,6 +19,11 @@ import java.util.Map;
  * All fields have safe defaults; a missing or wrongly typed field never throws.
  */
 public class AgentConfig {
+    /** 配置里未指定 stateFile 时用的名字；相对路径按<b>实例目录</b>解析（不再按 jar 目录）。 */
+    public static final String DEFAULT_STATE_FILE = "state.json";
+    /** 配置里未指定 logFile 时用的名字；相对路径按 jar 目录解析。 */
+    public static final String DEFAULT_LOG_FILE = "gtnh-sync-agent.log";
+
     public String serverUrl = "";
     public String instancePath = "";
     public String submitToken = "";
@@ -28,8 +33,8 @@ public class AgentConfig {
     public int downloadThreads = 4;
     public boolean fullCheck = false;
     public boolean dryRun = false;
-    public String logFile = "gtnh-sync-agent.log";
-    public String stateFile = "gtnh-sync-state.json";
+    public String logFile = DEFAULT_LOG_FILE;
+    public String stateFile = DEFAULT_STATE_FILE;
     public List<String> ignoreGlobs = new ArrayList<>();
     public List<String> keepGlobs = new ArrayList<>();
     public Map<String, String> worldFolderMap = new LinkedHashMap<>();
@@ -37,17 +42,28 @@ public class AgentConfig {
     public String defaultProfile = "default";
     public String prismAccountsFile = "";
     public int usernameWaitSeconds = 15;
+    /** 整合包标识（默认 GTNH），随请求上报，服务端可据此区分包。 */
+    public String packName = "GTNH";
 
     /**
      * Load a config file. Returns null when the file is missing or unreadable.
      * Individual bad fields fall back to defaults rather than failing the load.
+     *
+     * <p>读进来先剥 UTF-8 BOM：Windows 上用记事本、PowerShell 5 的
+     * {@code Out-File -Encoding utf8} 写出来的 JSON 常带 BOM，
+     * {@code Json.parse} 会把它当非法字符直接失败，整份配置就白配了。</p>
      */
     public static AgentConfig load(Path file) {
         if (file == null || !Files.isRegularFile(file)) {
             return null;
         }
-        try (Reader reader = Files.newBufferedReader(file)) {
-            JsonValue rootValue = Json.parse(reader);
+        try {
+            byte[] raw = Files.readAllBytes(file);
+            String text = stripBom(new String(raw, StandardCharsets.UTF_8));
+            if (text.trim().isEmpty()) {
+                return null;
+            }
+            JsonValue rootValue = Json.parse(text);
             if (rootValue == null || !rootValue.isObject()) {
                 return null;
             }
@@ -68,13 +84,29 @@ public class AgentConfig {
             config.keepGlobs = getStringList(root, "keepGlobs");
             config.worldFolderMap = getStringMap(root, "worldFolderMap");
             config.accounts = getStringMap(root, "accounts");
-            config.defaultProfile = getString(root, "defaultProfile", config.defaultProfile);
+            // 档案名字段历史上叫过 profile，后来统一成 defaultProfile。
+            // 两个都认，免得上一个版本生成的配置（或者手写的）里的档案名被静默忽略。
+            config.defaultProfile = getString(root, "defaultProfile",
+                getString(root, "profile", config.defaultProfile));
             config.prismAccountsFile = getString(root, "prismAccountsFile", config.prismAccountsFile);
             config.usernameWaitSeconds = getInt(root, "usernameWaitSeconds", config.usernameWaitSeconds);
+            config.packName = getString(root, "pack",
+                getString(root, "packName", config.packName));
             return config;
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /** 去掉开头的 UTF-8 BOM（解码后是 \uFEFF）。 */
+    static String stripBom(String text) {
+        if (text == null || text.isEmpty()) {
+            return text;
+        }
+        if (text.charAt(0) == '\uFEFF') {
+            return text.substring(1);
+        }
+        return text;
     }
 
     /**

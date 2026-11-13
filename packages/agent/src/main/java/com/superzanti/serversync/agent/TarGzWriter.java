@@ -53,6 +53,56 @@ public final class TarGzWriter {
         }
     }
 
+    /**
+     * Same as {@link #write(Path, List)} but silently drops entries whose name
+     * cannot be represented in ustar, reporting them through {@code skipped}.
+     *
+     * <p>上传走这条路径：单条超长文件名只该让这一条漏掉，不该让整批提交失败。
+     * 以前 {@code write()} 抛 {@code IllegalArgumentException}，
+     * {@code Submitter} 外层 catch 一兜，本可以正常提交的几十个文件全白攒了。</p>
+     */
+    public static void writeSkipping(Path target, List<Entry> entries, List<String> skipped) throws Exception {
+        if (target == null) {
+            throw new IllegalArgumentException("target path is required");
+        }
+        Path absolute = target.toAbsolutePath();
+        Path parent = absolute.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        try (OutputStream fileOut = Files.newOutputStream(absolute);
+             GZIPOutputStream gzip = new GZIPOutputStream(fileOut)) {
+            if (entries != null) {
+                for (Entry entry : entries) {
+                    if (entry == null || entry.name == null || entry.name.isEmpty()) {
+                        continue;
+                    }
+                    if (!fits(entry.name)) {
+                        if (skipped != null) {
+                            skipped.add(entry.name);
+                        }
+                        continue;
+                    }
+                    writeEntry(gzip, entry);
+                }
+            }
+            gzip.write(new byte[BLOCK_SIZE]);
+            gzip.write(new byte[BLOCK_SIZE]);
+        }
+    }
+
+    /** ustar 能否表示这个路径（含 prefix/name 拆分）。 */
+    static boolean fits(String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
+        if (nameBytes.length <= NAME_MAX) {
+            return true;
+        }
+        return splitPath(nameBytes) != null;
+    }
+
     private static void writeEntry(OutputStream out, Entry entry) throws Exception {
         if (entry.name == null || entry.name.isEmpty()) {
             throw new IllegalArgumentException("entry name is required");

@@ -1,24 +1,32 @@
-# gtnh-sync-agent（客户端 javaagent）
+# mc-sync-agent（客户端 javaagent，上游文档）
 
 挂在游戏 JVM 上的 `-javaagent`，在游戏启动**前**把权威档（`mods` / `config` / `resourcepacks`）
-与服务器清单对齐，启动时拉取并集档（地图 `journeymap` / 蓝图 `schematics` / `options.txt` 的 `key_` 行），
-退出游戏时把本机新增或改过的并集文件上交。设计依据：`docs/GTNH_SYNC_IMPL_v0.2.md`。
+与服务器清单对齐，启动时拉取并集档（地图 / 蓝图 / `options.txt` 的 `key_` 行），
+退出游戏时把本机新增或改过的并集文件上交。
+
+面向**任意 Minecraft 整合包**，不绑定某一个：目录规则全部来自服务端清单，客户端不硬编码
+`mods/`、`journeymap/` 之类的假设。GTNH 是第一个支持、也是 `init` 默认预设对应的整合包
+（`--pack GTNH` + `--loader forge`），换包时改配置即可。
+
+本文是上游设计时期的说明，保留细节供排查；日常用法先看同目录的 `README.md`。
 
 ## 一、构建
 
-在仓库根目录执行：
+在 `packages/agent` 目录执行（仓库自带 wrapper，不必预装 Gradle）：
 
-```bat
-gradlew.bat build
+```powershell
+cd packages/agent
+.\gradlew.bat build
 ```
 
 产物固定为：
 
 ```
-build-agent\build\libs\gtnh-sync-agent.jar
+packages/agent/build/libs/gtnh-sync-agent.jar
 ```
 
-（`build` 会自动带上 `shadowJar`，不用手动单独跑；这个 fat jar 里**不含** forge 的内容。）
+（`build` 会自动带上 `shadowJar`，不用手动单独跑；这个 fat jar 里**不含**任何 mod 加载器的内容。）
+
 
 ## 二、挂到实例上
 
@@ -55,7 +63,7 @@ build-agent\build\libs\gtnh-sync-agent.jar
 | `fullCheck` | `true` = 每次都做全量哈希比对；`false` = 版本号一致时只做体积巡检。 |
 | `dryRun` | `true` = 只写日志不真下/真删，用来预演。 |
 | `logFile` | 日志文件名。相对路径按 **jar 同目录**解析；也可写绝对路径。 |
-| `stateFile` | 状态文件名（记「已对齐到第几号」）。相对路径按 **jar 同目录**解析。 |
+| `stateFile` | 状态文件名（记「已对齐到第几号」）。相对路径按 **实例目录（`instancePath`）** 解析——jar 是全机器共用的，而「同步到第几号」是每个实例自己的事；要放别处就写绝对路径。 |
 | `ignoreGlobs` | 忽略通配：命中的本地文件**不删也不下**（如 `**/*.disabled`、`**/*.part`）。 |
 | `keepGlobs` | 保留通配：命中的文件即使不在清单里也**不删**。 |
 | `worldFolderMap` | 地图目录映射，目前**只解析不强用**，配置里保留即可。 |
@@ -64,7 +72,7 @@ build-agent\build\libs\gtnh-sync-agent.jar
 | `prismAccountsFile` | 留空 = 自动从 `instancePath` 向上最多 4 层找 Prism 根的 `accounts.json`；也可写绝对路径。 |
 | `usernameWaitSeconds` | 等 Prism 从 stdin 喂 `--username` 的上限秒数（默认 15）。超时就改走 `accounts.json`。 |
 
-> 日志与状态文件默认写在本 agent jar 的同目录下（相对路径以 jar 所在目录为基准）。
+> 日志默认写在 agent jar 的同目录下（相对路径以 jar 所在目录为基准）；状态文件默认写在实例目录下。
 
 ## 四、行为要点
 
@@ -99,7 +107,11 @@ build-agent\build\libs\gtnh-sync-agent.jar
 
 ## 四点五、手动跑一轮（不开游戏时）
 
-不启动游戏也能对齐一轮：拿一个 JVM 直接把 agent 挂上跑 `-version` 即可（agent 在 premain 里做完同步，JVM 随即退出）。
+不启动游戏也能对齐一轮，两种办法：
+
+1. 命令行：`java -jar gtnh-sync-agent.jar sync --config .\agent-config.json`（见 `README.md`）；
+2. 老办法：拿一个 JVM 直接把 agent 挂上跑 `-version`（agent 在 premain 里发起同步，JVM 随即退出）。
+
 在 Prism 的 RFB 启动链下真机验证过的命令（`java`/`rfb` 路径按本机改）：
 
 ```powershell
@@ -125,25 +137,35 @@ premain 只是把同步丢到后台线程，所以 `-version` 场景下 JVM 会�
 ## 六、代码位置
 
 ```
-build-agent/
+packages/agent/
   build.gradle
+  gradlew / gradlew.bat / gradle/wrapper/   # 仓库自带 wrapper（Gradle 8.14.3）
   example-agent-config.json
-  README.md                              # 本文件
+  README.md                                # 日常用法
+  README.upstream.md                       # 本文件：上游细节说明
   src/main/java/com/superzanti/serversync/agent/
-    SyncAgent.java                       # premain / agentmain 入口
-    AgentConfig.java                     # 读配置
-    AgentLog.java                        # 日志
-    SyncHttp.java                        # HTTP 封装
+    SyncAgent.java                         # premain / agentmain 入口 + 一轮同步主流程
+    SafePaths.java                         # 路径校验：越界拒绝 / junction·symlink 跳过
+    SyncResult.java                        # 退出码（0/1/2/3）与结果摘要
+    AgentConfig.java                       # 读配置（剥 BOM）
+    AgentLog.java                          # 日志（5 MB × 3 轮转）
+    SyncHttp.java                          # HTTP 封装（含 Content-Length 校验、agent 上报头）
     Manifest.java / ManifestFile.java / DirRule.java
-    SyncPlanner.java                     # 纯逻辑：算行动计划（权威档 / 并集档）
+    SyncPlanner.java                       # 纯逻辑：算行动计划（权威档 / 并集档）
     ActionEntry.java / EAction.java
-    SyncRunner.java                      # 执行计划（并行下载/预算/校验/原子落盘/清临时目录）
-    StdinReplayStream.java               # System.in 边读边照抄 + 认 --username
-    ProfileResolver.java                 # 用户名 -> 档案名 / 找 Prism accounts.json
-    OptionsKeyMerger.java                # 只合并 options.txt 的 key_ 行
-    SyncSession.java                     # 本轮快照 + 退出上交候选收集
-    Submitter.java                       # 退出时打包并 POST /submit
-    TarGzWriter.java                     # 纯 JDK ustar + gzip
-    StateStore.java                      # 读写状态（含 profile）
-  src/test/java/...                      # JUnit Jupiter 单测
+    SyncRunner.java                        # 执行计划（并行下载/预算/校验/原子落盘/清临时目录）
+    StdinReplayStream.java                 # System.in 边读边照抄 + 认 --username
+    ProfileResolver.java                   # 用户名 -> 档案名 / 找 Prism accounts.json
+    OptionsKeyMerger.java                  # 只合并 options.txt 的 key_ 行
+    SyncSession.java                       # 本轮快照 + 退出上交候选收集
+    Submitter.java                         # 退出时打包并 POST /submit
+    TarGzWriter.java                       # 纯 JDK ustar + gzip（超长名跳过而不是整批失败）
+    StateStore.java                        # 读写状态（含 profile）
+    cli/
+      Main.java                            # 命令行入口（Main-Class 指向它）
+      CliArgs.java                         # 参数解析 + 用法文本
+      AgentTemplates.java                  # init 生成的配置模板
+      Loader.java                          # 加载器预设（forge/fabric/neoforge/vanilla）
+      Doctor.java                          # 自检（只读，不改任何文件）
+  src/test/java/...                        # JUnit Jupiter 单测
 ```

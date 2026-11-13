@@ -10,10 +10,13 @@ javaagent 是**开机那一刻**从本地路径读 jar 的，读不了网上的�
 
 ## 构建
 
-```bash
+```powershell
 cd packages/agent-bootstrap
-gradle jar      # 产出 build/libs/gtnh-sync-bootstrap.jar（无外部依赖）
+.\gradlew.bat test   # 只跑单测
+.\gradlew.bat build  # 产出 build\libs\gtnh-sync-bootstrap.jar（无外部依赖）
 ```
+
+Linux/macOS 上用 `./gradlew`。不需要预先安装 Gradle，仓库自带 wrapper。
 
 ## 用法
 

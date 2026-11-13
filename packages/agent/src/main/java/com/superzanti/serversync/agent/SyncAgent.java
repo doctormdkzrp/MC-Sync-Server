@@ -8,9 +8,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
-import java.util.stream.Stream;
 
 /**
  * Java agent entry point.
@@ -85,8 +83,9 @@ public class SyncAgent {
     private static void startWorker(AgentConfig config, Path jarDir, AgentLog log, StdinReplayStream stdin) {
         Thread worker = new Thread(() -> {
             try {
-                sync(config, jarDir, log, stdin);
+                runSyncOnce(config, jarDir, log, stdin);
             } catch (Throwable t) {
+                // 兜底：runSyncOnce 已经吞了异常，这里再保一层，绝不让 worker 抛出到 JVM。
                 log.error("sync worker failed: " + t);
             }
         }, "gtnh-sync-worker");
@@ -130,17 +129,32 @@ public class SyncAgent {
         }
     }
 
-    private static void sync(AgentConfig config, Path jarDir, AgentLog log, StdinReplayStream stdin) {
+    /**
+     * 同步一次并返回结果。CLI 的 {@code sync} 走这里，javaagent 的 worker 也走这里。
+     *
+     * <p>不做任何进程级操作（不 exit、不写 System.exit），失败以 {@link SyncResult} 表达，
+     * 让调用方决定退出码——javaagent 那边永远不看退出码，CLI 那边据此返回。</p>
+     */
+    public static SyncResult runSyncOnce(AgentConfig config, Path jarDir, AgentLog log, StdinReplayStream stdin) {
+        try {
+            return sync(config, jarDir, log, stdin);
+        } catch (Throwable t) {
+            log.error("sync failed: " + t);
+            return SyncResult.of(SyncResult.FAILURES, "sync failed: " + t);
+        }
+    }
+
+    private static SyncResult sync(AgentConfig config, Path jarDir, AgentLog log, StdinReplayStream stdin) {
         if (config.serverUrl == null || config.serverUrl.isEmpty()) {
             log.warn("serverUrl not configured, sync skipped");
             System.out.println("[gtnh-sync-agent] sync skipped: no serverUrl");
-            return;
+            return SyncResult.of(SyncResult.CONFIG_ERROR, "serverUrl not configured");
         }
         Path instance = resolveInstance(config);
         if (instance == null || !Files.isDirectory(instance)) {
             log.warn("instance path not found, sync skipped: " + config.instancePath);
             System.out.println("[gtnh-sync-agent] sync skipped: instance not found");
-            return;
+            return SyncResult.of(SyncResult.CONFIG_ERROR, "instance path not found: " + config.instancePath);
         }
 
         String profile = resolveProfile(config, jarDir, instance, stdin, log);
@@ -150,7 +164,7 @@ public class SyncAgent {
         if (manifest == null) {
             log.warn("cannot reach server or manifest invalid, sync skipped");
             System.out.println("[gtnh-sync-agent] sync skipped: cannot reach server");
-            return;
+            return SyncResult.of(SyncResult.SERVER_UNREACHABLE, "cannot reach server or manifest invalid");
         }
 
         SyncSession current = new SyncSession(config, log, http, instance, profile);
@@ -158,7 +172,9 @@ public class SyncAgent {
         collectRules(current, manifest);
         session = current;
 
-        StateStore stateStore = new StateStore(AgentConfig.resolveRelative(jarDir, config.stateFile), log);
+        // 状态文件必须跟着实例走：同一台机器上多个整合包实例若共用一个 state.json，
+        // 会互相把 version 覆盖成对方的，导致每次启动都判成 full 全量校验。
+        StateStore stateStore = new StateStore(resolveStateFile(config, instance, jarDir), log);
         StateStore.State state = stateStore.read();
 
         boolean full = config.fullCheck || state.version != manifest.version;
@@ -232,7 +248,12 @@ public class SyncAgent {
         state.profile = profile;
         state.downloaded = runner.getDownloaded();
         state.deleted = runner.getDeleted();
-        stateStore.write(state);
+        if (config.dryRun) {
+            // dryRun 不许动状态文件：否则下次真跑会以为已对齐而跳过校验。
+            log.info("[dryRun] state file not updated");
+        } else {
+            stateStore.write(state);
+        }
 
         current.manifestVersion = manifest.version;
 
@@ -246,6 +267,36 @@ public class SyncAgent {
             + " profile=" + profile
             + " downloaded=" + runner.getDownloaded()
             + " deleted=" + runner.getDeleted());
+        return SyncResult.done(runner.getDownloaded(), runner.getDeleted(), runner.getFailed(),
+            manifest.version, profile);
+    }
+
+    /**
+     * 状态文件落盘位置。
+     *
+     * <p>默认 {@code state.json} 解析到<b>实例目录</b>下，不是 jar 目录：jar 是全机器共用的，
+     * 而「同步到哪个版本」是每个实例自己的事。配置里写绝对路径则按绝对路径。
+     * 老的默认值 {@code gtnh-sync-state.json}（jar 同目录）保留兼容：只有显式配置才用它。</p>
+     */
+    static Path resolveStateFile(AgentConfig config, Path instance, Path jarDir) {
+        String value = config == null || config.stateFile == null || config.stateFile.isEmpty()
+            ? AgentConfig.DEFAULT_STATE_FILE : config.stateFile;
+        try {
+            Path candidate = java.nio.file.Paths.get(value);
+            if (candidate.isAbsolute()) {
+                return candidate.normalize();
+            }
+            if (SafePaths.isWindows()) {
+                // 防御：/foo 这种在 Windows 上是「当前盘根」，不是绝对路径的意外情况。
+                Path rooted = instance.getRoot();
+                if (rooted != null && candidate.startsWith(rooted)) {
+                    return instance.resolve(candidate).normalize();
+                }
+            }
+            return instance.resolve(candidate).normalize();
+        } catch (Throwable t) {
+            return instance.resolve(AgentConfig.DEFAULT_STATE_FILE);
+        }
     }
 
     private static String resolveProfile(AgentConfig config, Path jarDir, Path instance,
@@ -320,11 +371,17 @@ public class SyncAgent {
     /**
      * 「按项合并」：把服务端那份按键行/配置项合并进本地文件。命中多少条规则就合多少个文件
      * （options.txt 之外，config 里被选成「按项合并」的单个配置文件也走这里）。
+     *
+     * <p>dryRun 下必须只报告不落盘——否则「预览」会改掉真实文件，这个开关就没意义了。</p>
      */
     private static void mergeKeyRules(SyncSession session, Manifest manifest, Path instance,
                                       SyncHttp http, AgentLog log) {
         for (DirRule rule : session.keyRules) {
             if (rule == null) {
+                continue;
+            }
+            if (session.config != null && session.config.dryRun) {
+                log.info("[dryRun] would merge server key lines into " + localRoot(rule));
                 continue;
             }
             mergeOneKeyRule(rule, manifest, instance, http, log);
@@ -414,62 +471,64 @@ public class SyncAgent {
         return rule.path;
     }
 
+    /**
+     * 把清单/规则里的相对路径解析到实例目录下。
+     *
+     * <p>只做结构校验（不许绝对路径、不许 {@code ..} 跑出实例）。这里<b>有意</b>不跟随链接后
+     * 再比对真实路径：写入阶段允许用户把某个子目录设成 junction（把 journeymap 挪到别的盘是
+     * 合法用法）。删除侧另有更严格的 {@link SafePaths#resolveForDelete}。</p>
+     */
     private static Path resolveLocal(Path instance, String relativePosixPath) {
         if (relativePosixPath == null || relativePosixPath.isEmpty()) {
             return instance;
         }
-        try {
-            Path resolved = instance.resolve(relativePosixPath.replace('/', File.separatorChar)).normalize();
-            if (!resolved.startsWith(instance.normalize())) {
-                return null;
-            }
-            return resolved;
-        } catch (Throwable t) {
-            return null;
-        }
+        return SafePaths.resolveWithin(instance, relativePosixPath);
     }
 
+    /**
+     * 列出 dirRoot 下（或 singleFile 本身）的文件，<b>跳过链接目录</b>。
+     *
+     * <p>这是 junction 误删事故的第一道闸：只要扫描不列出来，这些文件就永远不会被计划成
+     * 「服务端没有的多余文件」，也就永远不会被删。</p>
+     */
     private static List<SyncPlanner.LocalFile> listLocalFiles(Path instance, Path dirRoot, boolean withHash, AgentLog log) {
         List<SyncPlanner.LocalFile> out = new ArrayList<>();
         if (dirRoot == null) {
             return out;
         }
         // 单文件级别的 union 规则：根是文件本身，直接当一条记录。
-        boolean singleFile = Files.isRegularFile(dirRoot);
-        if (!singleFile && !Files.isDirectory(dirRoot)) {
+        boolean singleFile = Files.isRegularFile(dirRoot, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if (!singleFile && !Files.isDirectory(dirRoot, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             return out;
         }
-        List<Path> targets = new ArrayList<>();
+        List<Path> targets;
         try {
             if (singleFile) {
+                targets = new ArrayList<>();
                 targets.add(dirRoot);
             } else {
-                try (Stream<Path> stream = Files.walk(dirRoot)) {
-                    Iterator<Path> iterator = stream.filter(Files::isRegularFile).iterator();
-                    while (iterator.hasNext()) {
-                        targets.add(iterator.next());
-                    }
-                }
-            }
-            for (Path file : targets) {
-                try {
-                    String rel = instance.relativize(file).toString().replace(File.separatorChar, '/');
-                    long size = Files.size(file);
-                    String hash = null;
-                    if (withHash) {
-                        try {
-                            hash = HashUtil.sha256Hex(file);
-                        } catch (Throwable t) {
-                            hash = null;
-                        }
-                    }
-                    out.add(new SyncPlanner.LocalFile(rel, size, hash));
-                } catch (Throwable t) {
-                    log.warn("failed to inspect local file " + file + ": " + t);
-                }
+                targets = SafePaths.walkRegularFiles(dirRoot, log);
             }
         } catch (Throwable t) {
             log.warn("local scan failed for " + dirRoot + ": " + t);
+            return out;
+        }
+        for (Path file : targets) {
+            try {
+                String rel = instance.relativize(file).toString().replace(File.separatorChar, '/');
+                long size = Files.size(file);
+                String hash = null;
+                if (withHash) {
+                    try {
+                        hash = HashUtil.sha256Hex(file);
+                    } catch (Throwable t) {
+                        hash = null;
+                    }
+                }
+                out.add(new SyncPlanner.LocalFile(rel, size, hash));
+            } catch (Throwable t) {
+                log.warn("failed to inspect local file " + file + ": " + t);
+            }
         }
         return out;
     }
@@ -502,7 +561,7 @@ public class SyncAgent {
         return jarDir.resolve(DEFAULT_CONFIG_NAME);
     }
 
-    static Path agentJarDir() {
+    public static Path agentJarDir() {
         try {
             URL location = SyncAgent.class.getProtectionDomain().getCodeSource().getLocation();
             Path path = Paths.get(location.toURI());

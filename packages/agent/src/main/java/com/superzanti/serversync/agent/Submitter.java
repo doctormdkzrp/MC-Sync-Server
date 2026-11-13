@@ -22,6 +22,10 @@ public final class Submitter {
             if (session == null) {
                 return;
             }
+            if (session.config != null && session.config.dryRun) {
+                info(log, "[dryRun] would submit local changes, skipped");
+                return;
+            }
             List<TarGzWriter.Entry> entries = SyncSession.collectSubmissions(session);
             if (entries.isEmpty()) {
                 info(log, "nothing to submit");
@@ -29,12 +33,22 @@ public final class Submitter {
             }
 
             temp = SyncAgent.agentJarDir().resolve("gtnh-sync-submit-" + currentPid() + ".tar.gz");
-            TarGzWriter.write(temp, entries);
+            List<String> skipped = new java.util.ArrayList<>();
+            TarGzWriter.writeSkipping(temp, entries, skipped);
+            if (!skipped.isEmpty()) {
+                warn(log, "skipped " + skipped.size() + " entr(ies) with names too long for tar: "
+                    + String.join(", ", skipped));
+            }
+            int shipped = entries.size() - skipped.size();
+            if (shipped <= 0) {
+                info(log, "nothing to submit after skipping unrepresentable names");
+                return;
+            }
             byte[] body = Files.readAllBytes(temp);
             int status = session.http.submit(session.profile, body);
             String response = summarize(session.http.lastResponseBody());
             if (status == 200) {
-                info(log, "submitted " + entries.size() + " entries: HTTP " + status + " " + response);
+                info(log, "submitted " + shipped + " entries: HTTP " + status + " " + response);
             } else {
                 warn(log, "submit failed: HTTP " + status + " " + response);
             }

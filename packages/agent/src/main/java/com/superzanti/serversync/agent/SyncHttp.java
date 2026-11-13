@@ -18,13 +18,49 @@ import java.nio.file.Path;
  * want to gamble on.
  */
 public class SyncHttp {
+    /** docs/API-V2.md §2.3 约定的 agent 上报头。 */
+    static final String HEADER_VERSION = "x-agent-version";
+    static final String HEADER_MACHINE = "x-agent-machine";
+    static final String HEADER_PLATFORM = "x-agent-platform";
+    static final String HEADER_PACK = "x-agent-pack";
+
     private final AgentConfig config;
     private final AgentLog log;
     private volatile String lastResponseBody = "";
 
     public SyncHttp(AgentConfig config, AgentLog log) {
         this.config = config;
-        this.log = log;
+        // 传 null 表示「不要日志」（doctor 与单测会这样用）。这里的兜底是空实现，
+        // 否则每处 log.warn 都要判空，漏一处就是一次 NPE——而 NPE 在 fail-open 路径上
+        // 会被最外层 catch 吞掉，症状就变成「同步莫名其妙什么都没做」。
+        this.log = log == null ? new AgentLog(null) : log;
+    }
+
+    /**
+     * 给所有请求挂上「谁、什么版本、什么平台」——管理台靠这个认机器和判断旧版。
+     * 大小写不敏感：HttpURLConnection 内部会规范化，服务端读小写即可。
+     */
+    private void applyAgentHeaders(HttpURLConnection connection) {
+        if (connection == null) {
+            return;
+        }
+        try {
+            connection.setRequestProperty(HEADER_VERSION, AgentVersion.VERSION);
+            connection.setRequestProperty(HEADER_MACHINE, machineName());
+            connection.setRequestProperty(HEADER_PLATFORM, platformName());
+            String pack = config == null ? null : config.packName;
+            if (pack != null && !pack.isEmpty()) {
+                connection.setRequestProperty(HEADER_PACK, pack);
+            }
+        } catch (Throwable ignored) {
+            // 头写不进去也不该让请求失败。
+        }
+    }
+
+    static String platformName() {
+        String os = System.getProperty("os.name", "unknown");
+        String arch = System.getProperty("os.arch", "unknown");
+        return (os + "-" + arch).replace(' ', '_');
     }
 
     public Manifest fetchManifest() {
@@ -51,7 +87,7 @@ public class SyncHttp {
             connection.setConnectTimeout(toMillis(config.connectTimeoutSeconds));
             connection.setReadTimeout(toMillis(config.readTimeoutSeconds));
             connection.setRequestProperty("Accept", "application/json");
-            connection.setRequestProperty("X-Agent-Version", AgentVersion.VERSION);
+            applyAgentHeaders(connection);
             int status = connection.getResponseCode();
             if (status != 200) {
                 log.warn("manifest request returned HTTP " + status);
@@ -75,8 +111,43 @@ public class SyncHttp {
     }
 
     /**
+     * GET /api/agent/version（docs/API-V2.md §2.3，无需鉴权）。
+     * 返回响应体原文，失败返回 null；给 {@code doctor} 检查「服务端认的 agent 版本」用。
+     */
+    public String fetchAgentVersion() {
+        HttpURLConnection connection = null;
+        try {
+            URL url = new URL(joinUrl(config.serverUrl, "api/agent/version"));
+            connection = (HttpURLConnection) url.openConnection();
+            connection.setRequestMethod("GET");
+            connection.setConnectTimeout(toMillis(config.connectTimeoutSeconds));
+            connection.setReadTimeout(toMillis(config.readTimeoutSeconds));
+            connection.setRequestProperty("Accept", "application/json");
+            applyAgentHeaders(connection);
+            int status = connection.getResponseCode();
+            if (status != 200) {
+                log.warn("agent version endpoint returned HTTP " + status);
+                return null;
+            }
+            return readString(connection.getInputStream());
+        } catch (Throwable t) {
+            log.warn("agent version fetch failed: " + t);
+            return null;
+        } finally {
+            if (connection != null) {
+                connection.disconnect();
+            }
+        }
+    }
+
+    /**
      * Download /f/<path> into destPart. Returns true only when the response was
      * 200 and the body was fully written.
+     *
+     * <p>大文件下载必须核对 {@code Content-Length}：网络抖动、代理截断、服务端提前
+     * 关连接都会让 {@code read()} 干净地返回 -1，看起来像「下完了」。不核对的话半截
+     * jar 会被当成完整文件搬进 mods 目录，游戏直接崩在启动阶段，而 sha256 校验虽然
+     * 也会发现——但那时已经白下了一次，且日志里只有一句「hash mismatch」，看不出根因。</p>
      */
     public boolean download(String relativePath, Path destPart) {
         HttpURLConnection connection = null;
@@ -86,22 +157,36 @@ public class SyncHttp {
             connection.setRequestMethod("GET");
             connection.setConnectTimeout(toMillis(config.connectTimeoutSeconds));
             connection.setReadTimeout(toMillis(config.readTimeoutSeconds));
+            applyAgentHeaders(connection);
             int status = connection.getResponseCode();
             if (status != 200) {
                 log.warn("download returned HTTP " + status + " for " + relativePath);
                 return false;
             }
+            long expectedLength = contentLength(connection);
             Path parent = destPart.getParent();
             if (parent != null) {
                 Files.createDirectories(parent);
             }
+            long written = 0L;
             try (InputStream in = connection.getInputStream();
                  OutputStream out = Files.newOutputStream(destPart)) {
                 byte[] buffer = new byte[8192];
                 int read;
                 while ((read = in.read(buffer)) > 0) {
                     out.write(buffer, 0, read);
+                    written += read;
                 }
+            }
+            if (expectedLength >= 0L && written != expectedLength) {
+                log.warn("truncated download for " + relativePath + ": wrote " + written
+                    + " of " + expectedLength + " byte(s)");
+                try {
+                    Files.deleteIfExists(destPart);
+                } catch (Throwable ignored) {
+                    // 交给上面的重试去覆盖。
+                }
+                return false;
             }
             return true;
         } catch (Throwable t) {
@@ -111,6 +196,19 @@ public class SyncHttp {
             if (connection != null) {
                 connection.disconnect();
             }
+        }
+    }
+
+    /**
+     * 取 Content-Length；服务端用了分块传输或没给长度时返回 -1（此时不做长度校验）。
+     * 注意 {@code getContentLengthLong()} 在老 JVM 上可用，GTNH 用的是 Java 8+。
+     */
+    private static long contentLength(HttpURLConnection connection) {
+        try {
+            long value = connection.getContentLengthLong();
+            return value < 0L ? -1L : value;
+        } catch (Throwable t) {
+            return -1L;
         }
     }
 
@@ -155,6 +253,7 @@ public class SyncHttp {
             connection.setRequestMethod("GET");
             connection.setConnectTimeout(toMillis(config.connectTimeoutSeconds));
             connection.setReadTimeout(toMillis(config.readTimeoutSeconds));
+            applyAgentHeaders(connection);
             int status = connection.getResponseCode();
             if (status != 200) {
                 log.warn("fetch returned HTTP " + status + " for " + repoRelativePath);
@@ -190,6 +289,7 @@ public class SyncHttp {
             connection.setReadTimeout(toMillis(config.readTimeoutSeconds));
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/gzip");
+            applyAgentHeaders(connection);
             if (config.submitToken != null && !config.submitToken.isEmpty()) {
                 connection.setRequestProperty("X-Sync-Token", config.submitToken);
             }

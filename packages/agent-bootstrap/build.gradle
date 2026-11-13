@@ -3,12 +3,34 @@ plugins {
 }
 
 group = "com.mcsync"
-version = "0.3.0"
+version = "0.4.0"
+
+repositories {
+    mavenCentral()
+}
 
 java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(17)
     }
+}
+
+// 与 agent 一致：源码里的中文注释是 UTF-8，Windows 中文版 javac 默认按 GBK 读会报错。
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = "UTF-8"
+}
+
+tasks.withType(Test).configureEach {
+    systemProperty "file.encoding", "UTF-8"
+}
+
+dependencies {
+    testImplementation "org.junit.jupiter:junit-jupiter-api:5.8.2"
+    testRuntimeOnly "org.junit.jupiter:junit-jupiter-engine:5.8.2", "org.junit.platform:junit-platform-launcher:1.8.2"
+}
+
+test {
+    useJUnitPlatform()
 }
 
 // 没有外部依赖，普通 jar 就够（不需要 shadow）。

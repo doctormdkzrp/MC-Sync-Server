@@ -56,6 +56,36 @@ public class TarGzWriterTest {
         assertThrows(IllegalArgumentException.class, () -> TarGzWriter.write(target, entries));
     }
 
+    @Test
+    @DisplayName("writeSkipping drops only the entry that cannot fit, keeping the rest")
+    void writeSkippingDropsOnlyOverlongEntry(@TempDir Path dir) throws Exception {
+        byte[] keepData = "kept".getBytes(StandardCharsets.UTF_8);
+        Path target = dir.resolve("out.tar.gz");
+        List<TarGzWriter.Entry> entries = Arrays.asList(
+            new TarGzWriter.Entry("journeymap/a.png", keepData),
+            new TarGzWriter.Entry("b".repeat(300), new byte[]{9}),
+            new TarGzWriter.Entry("config/Waila.cfg", "B:x=true".getBytes(StandardCharsets.UTF_8)));
+        java.util.List<String> skipped = new java.util.ArrayList<>();
+        TarGzWriter.writeSkipping(target, entries, skipped);
+
+        assertEquals(1, skipped.size(), "只该跳过那一条超长名字：" + skipped);
+        assertEquals("b".repeat(300), skipped.get(0));
+
+        byte[] raw = gunzip(Files.readAllBytes(target));
+        int offset = assertEntry(raw, 0, "journeymap/a.png", keepData, false);
+        assertEntry(raw, offset, "config/Waila.cfg", "B:x=true".getBytes(StandardCharsets.UTF_8), false);
+    }
+
+    @Test
+    @DisplayName("fits() accepts representable names and rejects unrepresentable ones")
+    void fitsReportsRepresentability() {
+        assertTrue(TarGzWriter.fits("options.txt"));
+        assertTrue(TarGzWriter.fits("journeymap/data/mp/" + "w".repeat(98) + "/DIM0/0,0.png"));
+        assertFalse(TarGzWriter.fits("a".repeat(300)), "无分隔符的超长名字 ustar 表示不了");
+        assertFalse(TarGzWriter.fits(""));
+        assertFalse(TarGzWriter.fits(null));
+    }
+
     private static int assertEntry(byte[] raw, int offset, String expectedName, byte[] expectedData, boolean expectPrefix) {
         assertEquals("ustar", new String(raw, offset + 257, 5, StandardCharsets.US_ASCII));
         assertEquals(0, raw[offset + 262]);

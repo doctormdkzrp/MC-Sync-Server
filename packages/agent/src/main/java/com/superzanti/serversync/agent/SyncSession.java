@@ -2,6 +2,7 @@ package com.superzanti.serversync.agent;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -9,7 +10,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Stream;
 
 /**
  * Snapshot of one startup sync round handed to the JVM shutdown hook. The
@@ -46,8 +46,10 @@ public final class SyncSession {
     /**
      * Collect the entries to submit on exit: every line-union file in full (the
      * server merges it line by line), plus union files that are new or whose
-     * hash differs from the startup baseline. Zero-byte and very recently
-     * written files are skipped for this round.
+     * hash differs from the startup baseline.
+     *
+     * <p>只跳过「刚刚写过」的文件（可能还在被游戏写）。<b>0 字节文件不再跳过</b>：
+     * 玩家清空一个配置文件正是要把它同步上去的状态，跳过就永远传不上去。</p>
      */
     public static List<TarGzWriter.Entry> collectSubmissions(SyncSession s) throws Exception {
         List<TarGzWriter.Entry> entries = new ArrayList<>();
@@ -62,7 +64,7 @@ public final class SyncSession {
             }
             String rel = localRelativePath(rule);
             Path local = resolveLocal(s.instance, rel);
-            if (local == null || !Files.isRegularFile(local)) {
+            if (local == null || !Files.isRegularFile(local, LinkOption.NOFOLLOW_LINKS)) {
                 continue;
             }
             try {
@@ -84,27 +86,18 @@ public final class SyncSession {
                 continue;
             }
             // 单文件级别的 union 规则（把某个配置文件设成「每人一份」）：根就是文件本身。
-            boolean singleFile = Files.isRegularFile(root);
-            if (!singleFile && !Files.isDirectory(root)) {
+            boolean singleFile = Files.isRegularFile(root, LinkOption.NOFOLLOW_LINKS);
+            if (!singleFile && !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
                 continue;
             }
             int skippedRecent = 0;
-            List<Path> files = new ArrayList<>();
-            if (singleFile) {
-                files.add(root);
-            } else {
-                try (Stream<Path> stream = Files.walk(root)) {
-                    stream.filter(Files::isRegularFile).forEach(files::add);
-                }
-            }
+            // 扫描跳过链接目录，和历史提交口径一致：junction 指向的别处文件不该被传上去。
+            List<Path> files = singleFile
+                ? java.util.Collections.singletonList(root)
+                : SafePaths.walkRegularFiles(root, s.log);
             for (Path file : files) {
                 try {
-                    long size = Files.size(file);
-                    if (size == 0L) {
-                        skippedRecent++;
-                        continue;
-                    }
-                    long mtime = Files.getLastModifiedTime(file).toMillis();
+                    long mtime = Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toMillis();
                     if (System.currentTimeMillis() - mtime < RECENT_WRITE_MILLIS) {
                         skippedRecent++;
                         continue;
@@ -132,7 +125,7 @@ public final class SyncSession {
             }
             if (skippedRecent > 0 && s.log != null) {
                 s.log.log("DEBUG", "submit scan skipped " + skippedRecent
-                    + " busy/empty file(s) under " + relRoot);
+                    + " busy file(s) under " + relRoot);
             }
         }
         return entries;
@@ -153,15 +146,7 @@ public final class SyncSession {
         if (instance == null || relativePosixPath == null || relativePosixPath.isEmpty()) {
             return null;
         }
-        try {
-            Path resolved = instance.resolve(relativePosixPath.replace('/', File.separatorChar)).normalize();
-            if (!resolved.startsWith(instance.normalize())) {
-                return null;
-            }
-            return resolved;
-        } catch (Throwable t) {
-            return null;
-        }
+        return SafePaths.resolveWithin(instance, relativePosixPath);
     }
 
     static String toPosix(Path path) {

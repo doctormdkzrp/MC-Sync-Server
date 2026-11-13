@@ -117,6 +117,32 @@ public class AgentConfigTest {
     }
 
     @Test
+    @DisplayName("A UTF-8 BOM does not break config parsing")
+    void stripsUtf8Bom(@TempDir Path dir) throws Exception {
+        // 记事本另存为 UTF-8 会带 BOM，minimal-json 不认它，于是整份配置「读不到」。
+        String json = "\uFEFF{\"serverUrl\":\"http://127.0.0.1:38080\",\"stateFile\":\"s.json\"}";
+        Path file = dir.resolve("config.json");
+        Files.write(file, json.getBytes(StandardCharsets.UTF_8));
+
+        AgentConfig config = AgentConfig.load(file);
+        assertNotNull(config);
+        assertEquals("http://127.0.0.1:38080", config.serverUrl);
+        assertEquals("s.json", config.stateFile);
+    }
+
+    @Test
+    @DisplayName("stateFile defaults to an instance relative name so two instances never share it")
+    void stateFileDefaultsToInstanceRelativeName(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("config.json");
+        Files.write(file, "{}".getBytes(StandardCharsets.UTF_8));
+        AgentConfig config = AgentConfig.load(file);
+        assertNotNull(config);
+        // 审计里的严重项：默认落在 jar 目录会让两个实例互相污染状态。
+        assertEquals("state.json", config.stateFile);
+        assertFalse(config.stateFile.contains(":"), "默认值不该是绝对路径");
+    }
+
+    @Test
     @DisplayName("Relative paths resolve against the jar directory, absolute paths stay put")
     void resolveRelativePaths(@TempDir Path dir) {
         Path relative = AgentConfig.resolveRelative(dir, "logs/agent.log");

@@ -1,22 +1,49 @@
 # mc-sync-agent（客户端）
 
-挂在 Minecraft JVM 上的 javaagent：进游戏前照服务端清单对齐本地文件，退出时把并集档（按键 / 地图）上交。
+挂在 Minecraft JVM 上的 javaagent，同时也是命令行工具：进游戏前照服务端清单对齐本地文件，
+退出时把并集档（按键 / 地图 / 存档）上交。两种用法共用同一份同步实现。
 
 ## 依赖
 
-- JDK 17（编译）
-- Gradle 8.x（或用仓库自带 wrapper）
+- JDK 17（编译与运行）
+- 不需要装 Gradle：仓库自带 wrapper
 
 ## 构建
 
-```bash
+```powershell
 cd packages/agent
-gradle build        # 产出 build/libs/gtnh-sync-agent.jar（含单测）
+.\gradlew.bat test      # 只跑单测
+.\gradlew.bat build     # 产出 build\libs\gtnh-sync-agent.jar（含单测）
 ```
 
-## 用法（Prism / 任意启动器）
+在 Linux/macOS 上用 `./gradlew`。`build.gradle` 已把源码编码固定为 UTF-8（Windows 中文版
+javac 默认按 GBK 读文件，中文注释会报「不可映射字符」）。
 
-JVM 参数加一行：
+## 用法一：命令行（推荐给启动器 prelaunch）
+
+```powershell
+java -jar gtnh-sync-agent.jar sync   --config .\agent-config.json --max-seconds 180
+java -jar gtnh-sync-agent.jar init   --server-url http://HOST:PORT --instance "D:\instances\GTNH" --token XXX
+java -jar gtnh-sync-agent.jar init   --server-url http://HOST:PORT --instance "D:\instances\Pack" --token XXX --pack MyPack --loader fabric
+java -jar gtnh-sync-agent.jar doctor --config .\agent-config.json
+java -jar gtnh-sync-agent.jar version
+```
+
+| 命令 | 作用 |
+| --- | --- |
+| `sync` | 同步一次就退出。幂等，可重复调用；受 `--max-seconds` 约束 |
+| `init` | 不交互生成配置；已存在则拒绝覆盖，加 `--force` 才覆盖 |
+| `doctor` | 只做自检（配置 / 连通性 / 权限），**不改任何文件** |
+| `version` | 打印版本号 |
+
+公共选项：`--config <路径>`（默认 `./agent-config.json`）、`--dry-run`、`--json`。
+`init` 另支持 `--force`、`--loader forge|fabric|neoforge|vanilla`（默认 `forge`），
+加载器只决定生成的默认忽略 / 保留清单，生成后仍可手改。
+
+退出码：`0` 成功 / `1` 有失败项 / `2` 配置或参数错误 / `3` 服务端不可达。
+prelaunch 脚本里务必写成「不管退出码都继续启动」，别让同步失败挡住游戏。
+
+## 用法二：javaagent（不装启动器脚本时的老办法）
 
 ```
 -javaagent:<agent jar 路径>=<本机配置 json 路径>
@@ -28,8 +55,13 @@ JVM 参数加一行：
 -javaagent:I:/gtnh-sync/gtnh-sync-agent.jar=I:/gtnh-sync/gtnh-sync-agent.json
 ```
 
-- jar 全机器共用同一份（跟着发布包走）；
+这条路径**绝不抛异常、绝不阻止游戏启动**（fail-open）：同步出任何问题只写日志，
+游戏照常进。
+
+- jar 可以多机共用（跟着发布包走）；
 - **配置 json 每台机器各自一份**（`instancePath` 不同）；
+- **`stateFile` 默认 `state.json`，按实例目录解析**——一台机器上两个实例不会互相污染状态。
+  要放别处就填绝对路径。
 - 多账号不用换 jar：agent 按 stdin `--username` → 启动器 accounts.json 的当前档 → `defaultProfile` 三路认账号。
 
 > 文件名保持 `gtnh-sync-agent.jar`（沿用旧名，客户端 `-javaagent:` 一行不用改）。
@@ -42,4 +74,17 @@ JVM 参数加一行：
 
 ## 配置字段
 
-见 `example-agent-config.json`。关键项：`serverUrl`、`submitToken`、`instancePath`、`defaultProfile`、`dirs`（目录规则来自服务端清单，本地不用重复配）。
+先用 `init` 生成，再按需改。字段含义见 `example-agent-config.json`，关键项：
+`serverUrl`、`submitToken`、`instancePath`、`defaultProfile`、`stateFile`、`logFile`。
+目录规则（哪些目录归服务端、哪些是并集）来自服务端清单，本地不用重复配。
+
+`pack` 是整合包标识（默认 `GTNH`），会随请求头发给服务端，用于按包区分。
+
+## 安全边界
+
+- 服务端给的相对路径先过 `SafePaths.resolveWithin`，绝对路径、`..` 越界一律拒绝；
+- 删除前额外做真实路径校验（`toRealPath` + 大小写不敏感比较）；
+- **Windows junction / 符号链接目录整个跳过**：不扫描、不比较、更不会当「多余文件」删掉。
+  把 `journeymap`、`saves` 做成 junction 放到别的盘是常见玩法，不能因为同步把它们清空。
+
+日志按 5 MB 轮转，保留 3 份。

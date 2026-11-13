@@ -116,6 +116,9 @@ public final class BootstrapAgent {
 
     // ---- 跑真正的 agent ----
     private static void runRealAgent(Path agentJar, String configArgs, Instrumentation inst) throws Exception {
+        // 有意不关这个类加载器：真正的 agent 会在游戏进程里活很久（后台 worker、退出钩子
+        // 都要用它的类），关掉会让后续 getResource/懒加载直接 NoClassDefFoundError。
+        // 壳自己就是个一次性进程级对象，泄漏这一个 loader 不构成问题。
         URLClassLoader loader = new URLClassLoader(
             new URL[]{agentJar.toUri().toURL()}, ClassLoader.getSystemClassLoader());
         Class<?> cls = Class.forName(REAL_AGENT_CLASS, true, loader);
@@ -185,6 +188,10 @@ public final class BootstrapAgent {
     private static String readJsonString(Path configPath, String key) {
         try {
             String text = new String(Files.readAllBytes(configPath), StandardCharsets.UTF_8);
+            // 记事本 / PowerShell 5 的 UTF-8 输出会带 BOM，不剥掉第一条正则就匹配不上。
+            if (!text.isEmpty() && text.charAt(0) == '\uFEFF') {
+                text = text.substring(1);
+            }
             return jsonField(text, key);
         } catch (Throwable t) {
             log("读配置失败：" + t);
@@ -192,13 +199,83 @@ public final class BootstrapAgent {
         }
     }
 
-    private static String jsonField(String json, String key) {
+    static String jsonField(String json, String key) {
+        if (json == null || key == null || key.isEmpty()) {
+            return null;
+        }
         Matcher m = Pattern.compile(
                 "\"" + Pattern.quote(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"").matcher(json);
         if (!m.find()) {
             return null;
         }
-        return m.group(1).replace("\\\"", "\"").replace("\\\\", "\\");
+        return unescapeJson(m.group(1));
+    }
+
+    /**
+     * 按 JSON 规范单遍反转义。
+     *
+     * <p>以前是连着两次 {@code String.replace}（先 {@code \"} 再 {@code \\}）：那种写法
+     * 只对最常见的反斜杠路径碰巧成立，遇到 {@code \n}、{@code \t}、{@code &#92;uXXXX}
+     * 一律原样留着，还会因为「先换哪一对」把 {@code \\\"} 这类序列的层级搞乱。
+     * 单遍扫描才是唯一不会自我干扰的做法。</p>
+     */
+    static String unescapeJson(String text) {
+        if (text == null || text.isEmpty()) {
+            return text;
+        }
+        StringBuilder out = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c != '\\' || i + 1 >= text.length()) {
+                out.append(c);
+                continue;
+            }
+            char next = text.charAt(++i);
+            switch (next) {
+                case '"':
+                    out.append('"');
+                    break;
+                case '\\':
+                    out.append('\\');
+                    break;
+                case '/':
+                    out.append('/');
+                    break;
+                case 'b':
+                    out.append('\b');
+                    break;
+                case 'f':
+                    out.append('\f');
+                    break;
+                case 'n':
+                    out.append('\n');
+                    break;
+                case 'r':
+                    out.append('\r');
+                    break;
+                case 't':
+                    out.append('\t');
+                    break;
+                case 'u':
+                    if (i + 4 < text.length()) {
+                        try {
+                            int code = Integer.parseInt(text.substring(i + 1, i + 5), 16);
+                            out.append((char) code);
+                            i += 4;
+                        } catch (Throwable t) {
+                            out.append("\\u");
+                        }
+                    } else {
+                        out.append("\\u");
+                    }
+                    break;
+                default:
+                    // 未知转义：原样保留（宁可留着反斜杠，也不吞掉用户路径里的字符）。
+                    out.append('\\').append(next);
+                    break;
+            }
+        }
+        return out.toString();
     }
 
     private static String sha256File(Path path) {
