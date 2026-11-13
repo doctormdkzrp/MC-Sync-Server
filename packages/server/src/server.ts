@@ -17,6 +17,7 @@ import { SyncCore } from "./core.js";
 import { AdminStore } from "./admin/store.js";
 import { McInstance } from "./admin/mcinstance.js";
 import { registerAdmin } from "./admin/routes.js";
+import { buildEffectiveDirs } from "./admin/strategy.js";
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -246,6 +247,15 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     store = new AdminStore(dataDir, core.repoRoot, ((cfg.admin as any)?.client_only_mods as string[]) ?? []);
     instance = new McInstance(cfg, store);
     webDist = ((cfg.admin as any)?.web_dist as string) ?? path.resolve(import.meta.dirname, "..", "..", "web", "dist");
+
+    // 管理台里设的「全服统一 / 每人一份 / 按项合并」策略要在发清单前生效
+    core.setDirs(
+      buildEffectiveDirs({
+        base: cfg.dirs ?? [],
+        overrides: store.strategies(),
+        repoRoot: core.repoRoot,
+      })
+    );
   }
 
   const app = buildApp(core, { store, instance, cfg, webDist });

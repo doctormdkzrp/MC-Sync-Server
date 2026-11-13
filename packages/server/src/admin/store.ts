@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { resolveWithin } from "../config.js";
+import type { StrategyOverride } from "./strategy.js";
 
 export type ModType = "both" | "server" | "client";
 
@@ -83,7 +84,12 @@ export class AdminStore {
   readonly repoRoot: string;
   readonly clientOnlyMods: Set<string>;
 
-  private meta: { mods: Record<string, ModMeta>; clients: AgentClient[]; settings: AdminSettings };
+  private meta: {
+    mods: Record<string, ModMeta>;
+    clients: AgentClient[];
+    settings: AdminSettings;
+    strategies: StrategyOverride[];
+  };
 
   constructor(dataDir: string, repoRoot: string, clientOnlyMods: string[] = []) {
     this.dataDir = dataDir;
@@ -96,6 +102,7 @@ export class AdminStore {
       mods: raw.mods ?? {},
       clients: raw.clients ?? [],
       settings: { ...DEFAULT_SETTINGS, ...(raw.settings ?? {}) },
+      strategies: Array.isArray(raw.strategies) ? raw.strategies : [],
     };
   }
 
@@ -149,6 +156,29 @@ export class AdminStore {
       this.meta.clients.push({ machine, profile, agentVersion: agentVersion || "?", lastSeen: nowIso() });
     }
     this.saveMeta();
+  }
+
+  // ---- 策略（哪些目录/文件全服统一、哪些每人一份/按项合并）----
+  strategies(): StrategyOverride[] {
+    return this.meta.strategies;
+  }
+
+  /** 设/改一条策略（按路径唯一）。 */
+  setStrategy(override: StrategyOverride): StrategyOverride[] {
+    const list = this.meta.strategies.filter((o) => o.path !== override.path);
+    list.push(override);
+    list.sort((a, b) => (a.path < b.path ? -1 : 1));
+    this.meta.strategies = list;
+    this.saveMeta();
+    return list;
+  }
+
+  /** 取消一条策略（回到「全服统一」）。 */
+  clearStrategy(relPath: string): { overrides: StrategyOverride[]; removed: StrategyOverride | null } {
+    const removed = this.meta.strategies.find((o) => o.path === relPath) ?? null;
+    this.meta.strategies = this.meta.strategies.filter((o) => o.path !== relPath);
+    this.saveMeta();
+    return { overrides: this.meta.strategies, removed };
   }
 
   // ---- 设置 ----

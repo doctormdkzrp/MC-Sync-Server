@@ -1,20 +1,40 @@
 <template>
   <section>
     <div class="grid2">
-      <div class="tree">
-        <div
-          v-for="e in sortedEntries"
-          :key="e.path"
-          class="ti"
-          :class="{ on: active === e.path }"
-          :style="{ paddingLeft: 6 + depth(e.path) * 14 + 'px' }"
-          :title="e.path"
-          @click="openFile(e.path)"
-        >
-          {{ displayPath(e.path) }}
+      <div class="tree-wrap">
+        <div class="tree-head">
+          <b style="font-size: 13px">config 目录</b>
+          <span class="muted">{{ headHint }}</span>
+          <span style="flex: 1"></span>
+          <button class="btn sm" @click="openStrategyAll">同步方式</button>
+          <button class="btn sm" :disabled="rootLoading" @click="reload">{{ rootLoading ? '加载中…' : '刷新' }}</button>
         </div>
-        <div v-if="!entries.length && !loadingTree" class="ti" style="cursor: default; color: #9ca3af">
-          {{ loadingTree ? '加载中…' : '没有可编辑的 config 文件' }}
+        <div class="tree">
+          <div
+            v-for="r in rows"
+            :key="r.key"
+            class="ti"
+            :class="{ on: active === r.node.path, dir: r.node.isDir, ph: r.placeholder }"
+            :style="{ paddingLeft: 4 + r.depth * 13 + 'px' }"
+            :title="r.placeholder ? '' : r.node.path"
+            @click="onRow(r)"
+          >
+            <span class="caret">{{ r.node.isDir ? (expanded.has(r.node.path) ? '▾' : '▸') : '' }}</span>
+            <span class="nm">{{ r.node.name }}</span>
+            <span v-if="!r.placeholder" style="flex: 1"></span>
+            <button
+              v-if="!r.placeholder"
+              class="stgchip"
+              :class="chipClass(r.node.strategy || 'shared')"
+              :title="strategyTitle(r.node)"
+              @click.stop="openStrategy(r)"
+            >
+              {{ chipText(r.node) }}
+            </button>
+          </div>
+          <div v-if="!rows.length && !rootLoading" class="ti ph" style="padding-left: 4px">
+            {{ rootLoading ? '加载中…' : '没有可编辑的 config 文件' }}
+          </div>
         </div>
       </div>
 
@@ -33,7 +53,7 @@
         </div>
 
         <div v-if="!active" class="wrap-empty" style="padding: 60px 20px">
-          左侧选一个 config 文件即可在线编辑（带行号、可搜索 Ctrl/Cmd+F）。
+          左侧点开目录、选一个 config 文件即可在线编辑（带行号、可搜索 Ctrl/Cmd+F）。
         </div>
         <template v-else>
           <div v-if="meta.binary" class="warn" style="margin: 10px">
@@ -51,10 +71,24 @@
 
     <p class="note" style="margin-top: 10px">
       Config 只给“能改”：带行号、能搜索、保存前自动留旧版（点“历史”能一键还原）；没有 mod 那些“名字/简介/类型”字段。
+      目录树按「点开一级读一级」加载——首次进页只读顶层，点开目录才读它下面那一级，不用再等整棵树。<br />
+      每行右边的小标签是这份配置的<b>同步方式</b>：<span class="stgchip gray">统一</span> 全服一份（默认）、
+      <span class="stgchip blue">每人一份</span> 各档案各存一份、<span class="stgchip purple">按项</span> 逐项合并。
+      点它就能改；带 <span class="muted">↑</span> 的是跟上层目录走。
     </p>
   </section>
 
   <HistoryDialog v-model:visible="history.visible" :path="history.path" @restored="onRestored" />
+  <StrategyDialog
+    v-model:visible="strategyDlg.visible"
+    :path="strategyDlg.path"
+    :is-dir="strategyDlg.isDir"
+    :current-mode="strategyDlg.currentMode"
+    :own-mode="strategyDlg.ownMode"
+    :inherited-prefix="strategyDlg.linePrefix"
+    :inherited-key-style="strategyDlg.keyStyle"
+    @changed="onStrategyChanged"
+  />
 </template>
 
 <script setup lang="ts">
@@ -66,10 +100,22 @@ import { fmtBytes, fmtTime } from '../format'
 import { confirmBox, fail, ok, toMessage } from '../ui'
 import CodeEditor from '../components/CodeEditor.vue'
 import HistoryDialog from '../components/HistoryDialog.vue'
-import type { ConfigTreeEntry, TimeLike } from '../types'
+import StrategyDialog from '../components/StrategyDialog.vue'
+import type { ConfigTreeEntry, KeyStyle, StrategyMode, TimeLike } from '../types'
 
-const entries = ref<ConfigTreeEntry[]>([])
-const loadingTree = ref(false)
+interface Row {
+  key: string
+  node: ConfigTreeEntry
+  depth: number
+  placeholder?: boolean
+}
+
+/** 已加载的每一层：目录路径 -> 直接子项（'' = 顶层） */
+const children = reactive(new Map<string, ConfigTreeEntry[]>())
+const expanded = reactive(new Set<string>())
+const loading = reactive(new Set<string>())
+const rootLoading = ref(false)
+
 const active = ref('')
 const content = ref('')
 const original = ref('')
@@ -80,28 +126,87 @@ const dirty = computed(() => active.value !== '' && content.value !== original.v
 const readOnly = computed(() => meta.binary)
 const isJson = computed(() => active.value.toLowerCase().endsWith('.json'))
 
-const sortedEntries = computed(() => [...entries.value].sort((a, b) => a.path.localeCompare(b.path)))
+const topEntries = computed<ConfigTreeEntry[]>(() => children.get('') ?? [])
+const headHint = computed(() => {
+  const n = topEntries.value.length
+  if (rootLoading.value) return '加载中…'
+  if (!n) return ''
+  return `顶层 ${n} 项 · 点目录展开`
+})
 
-function displayPath(p: string): string {
-  return p.replace(/^config\//, '')
-}
-function depth(p: string): number {
-  return Math.max(0, displayPath(p).split('/').length - 1)
-}
+/** 把展开的树摊平成可渲染的行（只摊开已加载的层）。 */
+const rows = computed<Row[]>(() => {
+  const out: Row[] = []
+  const walk = (dir: string, depth: number): void => {
+    for (const node of children.get(dir) ?? []) {
+      out.push({ key: node.path, node, depth })
+      if (!node.isDir || !expanded.has(node.path)) continue
+      const kids = children.get(node.path)
+      if (kids) {
+        if (!kids.length) {
+          out.push({
+            key: `${node.path}#empty`,
+            node: { path: '', name: '（空目录）', isDir: false, size: 0, mtime: null },
+            depth: depth + 1,
+            placeholder: true,
+          })
+        } else {
+          walk(node.path, depth + 1)
+        }
+      } else {
+        out.push({
+          key: `${node.path}#loading`,
+          node: { path: '', name: '加载中…', isDir: false, size: 0, mtime: null },
+          depth: depth + 1,
+          placeholder: true,
+        })
+      }
+    }
+  }
+  walk('', 0)
+  return out
+})
 
-async function loadTree(): Promise<void> {
-  loadingTree.value = true
+async function loadDir(dir: string): Promise<void> {
+  if (loading.has(dir)) return
+  loading.add(dir)
   try {
-    const res = await api.configTree()
-    entries.value = res.entries || []
+    const res = await api.configTree(dir)
+    children.set(dir, res.entries || [])
   } catch (e) {
     fail(toMessage(e))
   } finally {
-    loadingTree.value = false
+    loading.delete(dir)
   }
 }
 
-onMounted(loadTree)
+async function reload(): Promise<void> {
+  children.clear()
+  expanded.clear()
+  rootLoading.value = true
+  await loadDir('')
+  rootLoading.value = false
+}
+
+onMounted(async () => {
+  rootLoading.value = true
+  await loadDir('')
+  rootLoading.value = false
+})
+
+async function onRow(r: Row): Promise<void> {
+  if (r.placeholder) return
+  if (r.node.isDir) {
+    if (expanded.has(r.node.path)) {
+      expanded.delete(r.node.path)
+    } else {
+      expanded.add(r.node.path)
+      if (!children.has(r.node.path)) await loadDir(r.node.path)
+    }
+    return
+  }
+  await openFile(r.node.path)
+}
 
 async function openFile(path: string): Promise<void> {
   if (path === active.value) return
@@ -154,6 +259,74 @@ function openHistory(): void {
   if (!active.value) return
   history.path = active.value
   history.visible = true
+}
+
+// ---- 同步方式（全服统一 / 每人一份 / 按项合并）----
+const strategyDlg = reactive<{
+  visible: boolean
+  path: string
+  isDir: boolean
+  currentMode?: StrategyMode
+  ownMode?: StrategyMode
+  linePrefix?: string
+  keyStyle?: KeyStyle
+}>({ visible: false, path: '', isDir: false })
+
+/** 标签文案：继承来的加个 ↑，自己设的加个圆点，一眼看出是跟上层走还是自己定的。 */
+function chipText(node: ConfigTreeEntry): string {
+  const m = node.strategy || 'shared'
+  if (m === 'shared') return '统一'
+  const base = m === 'union' ? '每人一份' : '按项'
+  return node.strategyInherited ? `${base} ↑` : `${base} ●`
+}
+
+function chipClass(m: StrategyMode): string {
+  return m === 'union' ? 'blue' : m === 'line-union' ? 'purple' : 'gray'
+}
+
+function strategyTitle(node: ConfigTreeEntry): string {
+  const m = node.strategy || 'shared'
+  const head =
+    m === 'shared'
+      ? '全服统一（默认）：客户端改了会被服务端覆盖'
+      : m === 'union'
+        ? '每人一份：各档案各存一份'
+        : `按项合并：逐项合并${node.linePrefix ? `（前缀 ${node.linePrefix}）` : ''}`
+  const tail = node.strategyInherited ? ' · 跟上层目录走' : m === 'shared' ? '' : ' · 自己设的'
+  return `${head}${tail}｜点这里改`
+}
+
+function openStrategy(r: Row): void {
+  if (r.placeholder) return
+  const node = r.node
+  strategyDlg.path = node.path
+  strategyDlg.isDir = node.isDir
+  strategyDlg.currentMode = node.strategy || 'shared'
+  strategyDlg.ownMode = node.strategyInherited ? undefined : node.strategy === 'shared' ? 'shared' : node.strategy
+  strategyDlg.linePrefix = node.linePrefix
+  strategyDlg.keyStyle = node.keyStyle
+  strategyDlg.visible = true
+}
+
+function openStrategyAll(): void {
+  strategyDlg.path = ''
+  strategyDlg.isDir = false
+  strategyDlg.currentMode = undefined
+  strategyDlg.ownMode = undefined
+  strategyDlg.visible = true
+}
+
+/** 改完策略：把已经读过的层重读一遍（标签要跟着变），展开状态和正在编辑的文件都不动。 */
+async function onStrategyChanged(): Promise<void> {
+  const dirs = Array.from(children.keys())
+  for (const d of dirs) {
+    try {
+      const res = await api.configTree(d)
+      children.set(d, res.entries || [])
+    } catch {
+      /* 单层刷新失败不影响别的层 */
+    }
+  }
 }
 
 async function onRestored(): Promise<void> {

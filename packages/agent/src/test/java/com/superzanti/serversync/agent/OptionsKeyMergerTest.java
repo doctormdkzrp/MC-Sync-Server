@@ -121,4 +121,61 @@ public class OptionsKeyMergerTest {
         assertEquals("key_good:value\n",
             new String(Files.readAllBytes(options), StandardCharsets.UTF_8));
     }
+
+    @Test
+    @DisplayName("option 方式（Forge 的 B:名=值）：只改一项，别的项与原有行都保留")
+    void optionStyleMergesForgeConfig(@TempDir Path dir) throws Exception {
+        Path cfg = dir.resolve("Waila.cfg");
+        String local = "# Configuration file\n"
+            + "general {\n"
+            + "    B:showOreDictTooltip=true\n"
+            + "    I:posx:0\n"          // 这一行故意用 : 分隔（老式写法）
+            + "    S:name=waila\n"
+            + "}\n";
+        Files.write(cfg, bytes(local));
+        byte[] server = bytes("B:showOreDictTooltip=false\nB:other=true\n");
+
+        OptionsKeyMerger.Result result = OptionsKeyMerger.merge(cfg, server, "", "option", null);
+
+        assertFalse(result.created);
+        assertTrue(result.changed);
+        String expected = "# Configuration file\n"
+            + "general {\n"
+            + "    B:showOreDictTooltip=false\n"
+            + "    I:posx:0\n"
+            + "    S:name=waila\n"
+            + "}\n"
+            + "B:other=true\n";
+        assertEquals(expected, new String(Files.readAllBytes(cfg), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    @DisplayName("option 方式也能带前缀（B:）：只合 B: 那几项")
+    void optionStyleWithPrefix(@TempDir Path dir) throws Exception {
+        Path cfg = dir.resolve("Waila.cfg");
+        Files.write(cfg, bytes("B:keep=true\nI:untouched=7\n"));
+        byte[] server = bytes("B:keep=false\nI:other=9\n");
+
+        OptionsKeyMerger.Result result = OptionsKeyMerger.merge(cfg, server, "B:", "option", null);
+
+        assertTrue(result.changed);
+        assertEquals("B:keep=false\nI:untouched=7\n",
+            new String(Files.readAllBytes(cfg), StandardCharsets.UTF_8));
+        assertEquals(1, result.keyLines);
+    }
+
+    @Test
+    @DisplayName("option 方式留在本地的那份不存在的键会补进文件末尾")
+    void optionStyleAddsMissingKeys(@TempDir Path dir) throws Exception {
+        Path cfg = dir.resolve("client.cfg");
+        Files.write(cfg, bytes("inventory.hidden=false\n"));
+        byte[] server = bytes("inventory.hidden=true\ngui.scale=2\n");
+
+        OptionsKeyMerger.Result result = OptionsKeyMerger.merge(cfg, server, "", "option", null);
+
+        assertTrue(result.changed);
+        assertEquals(2, result.keyLines);
+        assertEquals("inventory.hidden=true\ngui.scale=2\n",
+            new String(Files.readAllBytes(cfg), StandardCharsets.UTF_8));
+    }
 }

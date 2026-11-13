@@ -31,7 +31,8 @@ public final class SyncSession {
     /** When this sync round started; older union files count as the server's. */
     public long startedAtMillis = System.currentTimeMillis();
     public final List<DirRule> unionRules = new ArrayList<>();
-    public DirRule optionsRule;
+    /** 「按项合并」（line-union）的规则，可以有多个：options.txt 之外还可能有 config 里的单个配置文件。 */
+    public final List<DirRule> keyRules = new ArrayList<>();
     public int manifestVersion;
 
     public SyncSession(AgentConfig config, AgentLog log, SyncHttp http, Path instance, String profile) {
@@ -43,9 +44,10 @@ public final class SyncSession {
     }
 
     /**
-     * Collect the entries to submit on exit: options.txt in full, plus union
-     * files that are new or whose hash differs from the startup baseline.
-     * Zero-byte and very recently written files are skipped for this round.
+     * Collect the entries to submit on exit: every line-union file in full (the
+     * server merges it line by line), plus union files that are new or whose
+     * hash differs from the startup baseline. Zero-byte and very recently
+     * written files are skipped for this round.
      */
     public static List<TarGzWriter.Entry> collectSubmissions(SyncSession s) throws Exception {
         List<TarGzWriter.Entry> entries = new ArrayList<>();
@@ -54,13 +56,21 @@ public final class SyncSession {
         }
         Set<String> added = new LinkedHashSet<>();
 
-        if (s.optionsRule != null) {
-            String rel = localRelativePath(s.optionsRule);
-            Path options = resolveLocal(s.instance, rel);
-            if (options != null && Files.isRegularFile(options)) {
+        for (DirRule rule : s.keyRules) {
+            if (rule == null) {
+                continue;
+            }
+            String rel = localRelativePath(rule);
+            Path local = resolveLocal(s.instance, rel);
+            if (local == null || !Files.isRegularFile(local)) {
+                continue;
+            }
+            try {
                 if (added.add(rel)) {
-                    entries.add(new TarGzWriter.Entry(rel, Files.readAllBytes(options)));
+                    entries.add(new TarGzWriter.Entry(rel, Files.readAllBytes(local)));
                 }
+            } catch (Throwable t) {
+                warn(s.log, "submit candidate failed: " + local + ": " + t);
             }
         }
 
@@ -70,13 +80,22 @@ public final class SyncSession {
             }
             String relRoot = localRelativePath(rule);
             Path root = resolveLocal(s.instance, relRoot);
-            if (root == null || !Files.isDirectory(root)) {
+            if (root == null) {
+                continue;
+            }
+            // 单文件级别的 union 规则（把某个配置文件设成「每人一份」）：根就是文件本身。
+            boolean singleFile = Files.isRegularFile(root);
+            if (!singleFile && !Files.isDirectory(root)) {
                 continue;
             }
             int skippedRecent = 0;
             List<Path> files = new ArrayList<>();
-            try (Stream<Path> stream = Files.walk(root)) {
-                stream.filter(Files::isRegularFile).forEach(files::add);
+            if (singleFile) {
+                files.add(root);
+            } else {
+                try (Stream<Path> stream = Files.walk(root)) {
+                    stream.filter(Files::isRegularFile).forEach(files::add);
+                }
             }
             for (Path file : files) {
                 try {

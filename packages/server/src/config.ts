@@ -9,9 +9,23 @@ export interface DirRule {
   mode: "mirror" | "union" | "line-union";
   perAccount?: boolean;
   linePrefix?: string;
+  /** line-union 取键方式：prefix=行以 linePrefix 开头、取第一个 : 或 = 之前（现状，按键行）；
+   *  option=行以 linePrefix 开头、取第一个 = 之前（没有 = 就取第一个 :）之前（Forge 的 B:名=值）。 */
+  keyStyle?: "prefix" | "option";
   exclude?: string[];
   /** 管理台可见的额外元数据（可选，v0.3 起） */
   localPath?: string;
+}
+
+/** line-union 规则在仓库里的落点（各档案一份）。嵌套路径保留目录，例如
+ *  config/a/b.cfg + 档案 Fgod -> profiles/Fgod/config/a/b.key.txt；options.txt 仍是 profiles/<档案>/options.key.txt。 */
+export function lineUnionRepoPath(relPath: string, profile: string): string {
+  const rel = normPosix(relPath);
+  const dir = path.posix.dirname(rel);
+  const stem = path.posix.basename(rel, path.posix.extname(rel));
+  return dir === "." || dir === ""
+    ? `${PROFILES_DIR}/${profile}/${stem}.key.txt`
+    : `${PROFILES_DIR}/${profile}/${dir}/${stem}.key.txt`;
 }
 
 export interface ServerConfig {

@@ -38,7 +38,7 @@ public class SyncSessionTest {
             FileTime.fromMillis(System.currentTimeMillis() - 10_000L));
 
         SyncSession session = new SyncSession(new AgentConfig(), null, null, instance, "Fgod");
-        session.optionsRule = rule("options.txt", "line-union");
+        session.keyRules.add(rule("options.txt", "line-union"));
         session.unionRules.add(rule("journeymap", "union"));
         // Pretend the round started a minute ago: the backdated files above then
         // count as "written during this round".
@@ -99,6 +99,51 @@ public class SyncSessionTest {
             out.add(entry.name);
         }
         return out;
+    }
+
+    @Test
+    @DisplayName("Every line-union file is submitted, not just options.txt")
+    void submitsAllKeyRuleFiles(@TempDir Path instance) throws Exception {
+        write(instance.resolve("options.txt"), "key_attack:key.mouse.left\n");
+        write(instance.resolve("config/Waila.cfg"), "B:showOreDictTooltip=true\n");
+        write(instance.resolve("config/NEI/client.cfg"), "inventory.hidden=false\n");
+
+        SyncSession session = new SyncSession(new AgentConfig(), null, null, instance, "Fgod");
+        session.keyRules.add(rule("options.txt", "line-union"));
+        session.keyRules.add(rule("config/Waila.cfg", "line-union"));
+        session.keyRules.add(rule("config/NEI/client.cfg", "line-union"));
+
+        assertEquals(new TreeSet<>(Set.of("options.txt", "config/Waila.cfg", "config/NEI/client.cfg")),
+            names(SyncSession.collectSubmissions(session)));
+    }
+
+    @Test
+    @DisplayName("A single-file union rule (one config file set to per-player) is submitted too")
+    void submitsSingleFileUnionRule(@TempDir Path instance) throws Exception {
+        Path waila = write(instance.resolve("config/Waila.cfg"), "B:x=true\n");
+        write(instance.resolve("config/other.cfg"), "keep-me-out\n");
+
+        SyncSession session = new SyncSession(new AgentConfig(), null, null, instance, "Fgod");
+        session.unionRules.add(rule("config/Waila.cfg", "union"));
+        session.startedAtMillis = System.currentTimeMillis() - 60_000L;
+
+        Set<String> names = names(SyncSession.collectSubmissions(session));
+        // 服务端还没有这份（baseline 里没有），所以整份交上去
+        assertEquals(new TreeSet<>(Set.of("config/Waila.cfg")), names);
+        assertTrue(Files.isRegularFile(waila));
+    }
+
+    @Test
+    @DisplayName("A single-file union rule that is unchanged and server-owned is not re-uploaded")
+    void singleFileUnionRespectsBaseline(@TempDir Path instance) throws Exception {
+        Path waila = write(instance.resolve("config/Waila.cfg"), "B:x=true\n");
+
+        SyncSession session = new SyncSession(new AgentConfig(), null, null, instance, "Fgod");
+        session.unionRules.add(rule("config/Waila.cfg", "union"));
+        session.baseline.put("config/Waila.cfg", HashUtil.sha256Hex(waila));
+        session.startedAtMillis = System.currentTimeMillis() - 60_000L;
+
+        assertTrue(SyncSession.collectSubmissions(session).isEmpty());
     }
 
     private static DirRule rule(String path, String mode) {

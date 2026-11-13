@@ -9,6 +9,8 @@ public class ManifestFile {
     public String dir = "";
     public String localPath = "";
     public String linePrefix = "";
+    /** 见 DirRule.keyStyle：空/prefix=按键行；option=按第一个 = 取键。 */
+    public String keyStyle = "";
     public long size = -1;
     public String sha256 = "";
     public String tier = "";

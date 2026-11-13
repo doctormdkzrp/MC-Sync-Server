@@ -6,6 +6,16 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { ServerConfig, normPosix, resolveWithin } from "../config.js";
 import { SyncCore } from "../core.js";
 import { AdminStore, ModType } from "./store.js";
+import {
+  KeyStyle,
+  StrategyContext,
+  StrategyMode,
+  StrategyOverride,
+  buildEffectiveDirs,
+  effectiveStrategy,
+  seedProfiles,
+  validateOverride,
+} from "./strategy.js";
 import { readJarMeta, nameFromFile } from "./jarmeta.js";
 import { McInstance } from "./mcinstance.js";
 
@@ -300,19 +310,137 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
     const inConfigDirs = (rel: string): boolean =>
       configDirs.some((d) => rel === d || rel.startsWith(`${d}/`));
 
-    scope.get("/api/config/tree", async () => {
-      const entries: any[] = [];
-      for (const d of configDirs) {
-        const abs = path.join(core.repoRoot, ...d.split("/"));
-        for (const rel of listFiles(abs)) {
-          const full = path.join(abs, ...rel.split("/"));
-          const st = fs.statSync(full);
-          const relPath = `${d}/${rel}`;
-          entries.push({ path: relPath, name: relPath, size: st.size, mtime: st.mtime.toISOString() });
-        }
+    /** 目录排在前、再按名字排（懒加载每层都可能用到，抽出来）。 */
+    const byDirThenName = (a: any, b: any): number => {
+      if (!!a.isDir !== !!b.isDir) return a.isDir ? -1 : 1;
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    };
+
+    /**
+     * 只读「一层」：列出 absDir 的直接子项，不再往里递归。
+     * 目录不做 stat（只看类型就够，省掉成千上万次系统调用）。
+     */
+    const listOneLevel = (absDir: string, prefix: string): any[] => {
+      let items: fs.Dirent[] = [];
+      try {
+        items = fs.readdirSync(absDir, { withFileTypes: true });
+      } catch {
+        return [];
       }
-      entries.sort((a, b) => (a.path < b.path ? -1 : 1));
-      return { entries };
+      const out: any[] = [];
+      for (const de of items) {
+        if (de.name.startsWith(".")) continue;
+        const rel = prefix ? `${prefix}/${de.name}` : de.name;
+        if (de.isDirectory()) {
+          out.push({ path: rel, name: de.name, isDir: true, size: 0, mtime: null });
+          continue;
+        }
+        if (!de.isFile()) continue;
+        let st: fs.Stats;
+        try {
+          st = fs.statSync(path.join(absDir, de.name));
+        } catch {
+          continue;
+        }
+        out.push({ path: rel, name: de.name, isDir: false, size: st.size, mtime: st.mtime.toISOString() });
+      }
+      out.sort(byDirThenName);
+      return out;
+    };
+
+    /**
+     * config 目录树（按目录懒加载）：不带 path = 顶层（各 config 目录的直接子项）；
+     * 带 path = 该目录的直接子项。前端点开一级才拉一级，不再一次性递归读全树。
+     * 每项带当前生效的同步策略（shared=全服统一 / union=每人一份 / line-union=按项合并）。
+     */
+    scope.get("/api/config/tree", async (request, reply) => {
+      const q = (request.query ?? {}) as { path?: string };
+      const rel = normPosix(q.path ?? "");
+      const withStrategy = (entries: any[]): any[] =>
+        entries.map((e) => {
+          const s = effectiveStrategy(strategyCtx(), e.path);
+          return {
+            ...e,
+            strategy: s.mode,
+            strategyInherited: !s.own && s.mode !== "shared",
+            linePrefix: s.linePrefix,
+            keyStyle: s.keyStyle,
+          };
+        });
+      if (!rel) {
+        const entries: any[] = [];
+        for (const d of configDirs) {
+          entries.push(...listOneLevel(path.join(core.repoRoot, ...d.split("/")), d));
+        }
+        entries.sort(byDirThenName);
+        return { path: "", entries: withStrategy(entries) };
+      }
+      if (!inConfigDirs(rel)) return reply.code(400).send({ error: "只允许看 config 目录" });
+      const abs = resolveWithin(core.repoRoot, rel);
+      if (abs === null) return reply.code(400).send({ error: "非法路径" });
+      if (!fs.existsSync(abs)) return reply.code(404).send({ error: "没有这个目录" });
+      if (!fs.statSync(abs).isDirectory()) return reply.code(400).send({ error: "不是目录" });
+      return { path: rel, entries: withStrategy(listOneLevel(abs, rel)) };
+    });
+
+    // ---- 「全服统一 / 每人一份 / 按项合并」策略 ----
+    const strategyCtx = (): StrategyContext => ({
+      base: cfg.dirs ?? [],
+      overrides: store.strategies(),
+      repoRoot: core.repoRoot,
+    });
+
+    const applyStrategies = (): void => {
+      core.setDirs(buildEffectiveDirs(strategyCtx()));
+    };
+
+    scope.get("/api/config/strategy", async () => ({
+      overrides: store.strategies(),
+      dirs: buildEffectiveDirs(strategyCtx()),
+      overridableDirs: (cfg.dirs ?? [])
+        .filter((d) => (d.tier ?? "").toLowerCase() === "authoritative" && (d.mode ?? "").toLowerCase() === "mirror" && !d.perAccount)
+        .map((d) => normPosix(d.path)),
+    }));
+
+    scope.put("/api/config/strategy", async (request, reply) => {
+      const body = (request.body ?? {}) as {
+        path?: string;
+        mode?: StrategyMode;
+        linePrefix?: string;
+        keyStyle?: KeyStyle;
+      };
+      const rel = normPosix(body.path ?? "");
+      const mode = (body.mode ?? "shared") as StrategyMode;
+      if (!["shared", "union", "line-union"].includes(mode)) {
+        return reply.code(400).send({ error: "mode 只能是 shared / union / line-union" });
+      }
+      const err = mode === "shared" ? null : validateOverride(strategyCtx(), rel, mode);
+      if (err) return reply.code(400).send({ error: err });
+      if (mode === "line-union" && (body.keyStyle ?? "option") === "prefix" && !(body.linePrefix ?? "")) {
+        return reply.code(400).send({ error: "「按键行」取键方式必须填行前缀（例如 key_）" });
+      }
+
+      let seeded = { profiles: [] as string[], files: 0 };
+      let removed: StrategyOverride | null = null;
+      if (mode === "shared") {
+        removed = store.clearStrategy(rel).removed;
+        if (!removed && !fs.existsSync(path.join(core.repoRoot, ...rel.split("/")))) {
+          return reply.code(404).send({ error: `仓库里没有「${rel}」` });
+        }
+      } else {
+        const override: StrategyOverride = {
+          path: rel,
+          mode,
+          ...(mode === "line-union"
+            ? { linePrefix: body.linePrefix ?? "", keyStyle: (body.keyStyle ?? "option") as KeyStyle }
+            : {}),
+        };
+        // 先铺底再落策略：铺底用的是「切之前那份全服统一内容」
+        seeded = seedProfiles(strategyCtx(), rel, override);
+        store.setStrategy(override);
+      }
+      applyStrategies();
+      return { ok: true, overrides: store.strategies(), dirs: buildEffectiveDirs(strategyCtx()), seeded, removed };
     });
 
     scope.get("/api/config/file", async (request, reply) => {

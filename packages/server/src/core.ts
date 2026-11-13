@@ -11,6 +11,7 @@ import {
   PROTOCOL,
   ServerConfig,
   DirRule,
+  lineUnionRepoPath,
   normPosix,
   resolveToken,
   resolveWithin,
@@ -25,6 +26,7 @@ export interface ManifestFile {
   tier: string;
   owner: string;
   linePrefix?: string;
+  keyStyle?: "prefix" | "option";
 }
 
 export interface Manifest {
@@ -77,22 +79,35 @@ function isExcluded(relPosix: string, patterns: string[] | undefined): boolean {
   return false;
 }
 
-/** 取按键行的键名；不是按键行返回 null（认 `:` 与 `=` 两种分隔符）。 */
-function keyOf(line: string, prefix: string): string | null {
-  if (!line.startsWith(prefix)) return null;
-  let cut = -1;
-  for (const sep of [":", "="]) {
-    const idx = line.indexOf(sep);
-    if (idx >= 0 && (cut < 0 || idx < cut)) cut = idx;
+/**
+ * 取按键行的键名；不是按键行返回 null。
+ * - style=prefix（现状，Minecraft options.txt）：行以 prefix 开头，键名 = 第一个 `:` 或 `=` 之前那段。
+ * - style=option（Forge 的 `B:名=值`）：行以 prefix 开头，键名 = 第一个 `=` 之前那段（没有 `=` 才退回 `:` 之前）。
+ *   prefix 为空表示不限制行首。
+ */
+function keyOf(line: string, prefix: string, style: "prefix" | "option" = "prefix"): string | null {
+  // Forge 的 cfg 里选项是缩进的（`    B:名=值`），取键前先去掉行首空白；两端规则必须一致。
+  const t = line.replace(/^[\s\uFEFF\xA0]+/, "");
+  if (prefix && !t.startsWith(prefix)) return null;
+  const colon = t.indexOf(":");
+  const equals = t.indexOf("=");
+  let cut: number;
+  if (style === "option") {
+    cut = equals >= 0 ? equals : colon;
+  } else {
+    if (colon < 0) cut = equals;
+    else if (equals < 0) cut = colon;
+    else cut = Math.min(colon, equals);
   }
-  if (cut <= 0) return null;
-  return line.slice(0, cut);
+  if (cut <= 0 || cut <= prefix.length - 1) return null;
+  return t.slice(0, cut);
 }
 
 export class SyncCore {
   readonly cfg: ServerConfig;
   readonly repoRoot: string;
-  readonly dirs: DirRule[];
+  /** 生效的目录规则（= config.json 的 dirs ∪ 管理台里设的「每人一份/按项合并」策略）。 */
+  dirs: DirRule[];
   readonly stateFile: string;
   readonly snapshotDir: string;
   readonly snapshotKeep: number;
@@ -138,11 +153,14 @@ export class SyncCore {
   private ruleRepoPath(entry: DirRule, profile: string): string {
     const relDir = normPosix(entry.path);
     if (!entry.perAccount) return relDir;
-    if (entry.mode === "line-union") {
-      const stem = path.posix.basename(relDir, path.posix.extname(relDir));
-      return `${PROFILES_DIR}/${profile}/${stem}.key.txt`;
-    }
+    if (entry.mode === "line-union") return lineUnionRepoPath(relDir, profile);
     return `${PROFILES_DIR}/${profile}/${relDir}`;
+  }
+
+  /** 管理台改了「统一/各人各样」策略后换一套规则：清单缓存作废，下次请求重建。 */
+  setDirs(dirs: DirRule[]): void {
+    this.dirs = dirs ?? [];
+    this.invalidateManifest();
   }
 
   private absRepoPath(repoRel: string): string {
@@ -210,12 +228,21 @@ export class SyncCore {
       };
       if (entry.perAccount) dirOut.perAccount = true;
       if (entry.linePrefix !== undefined) dirOut.linePrefix = entry.linePrefix;
+      if (entry.keyStyle !== undefined) dirOut.keyStyle = entry.keyStyle;
 
       if (mode === "line-union") {
         dirsOut.push(dirOut);
         if (fs.existsSync(absPath) && fs.statSync(absPath).isFile()) {
           filesOut.push(
-            this.fileEntry(repoRel, relDir, absPath, entry, relDir, entry.linePrefix ?? "")
+            this.fileEntry(
+              repoRel,
+              relDir,
+              absPath,
+              entry,
+              relDir,
+              entry.linePrefix ?? "",
+              entry.keyStyle
+            )
           );
         }
         continue;
@@ -229,6 +256,13 @@ export class SyncCore {
       }
 
       dirsOut.push(dirOut);
+
+      // 单文件级别的 union（把某个配置文件设成「每人一份」）：规则路径就是文件本身。
+      if (fs.statSync(absPath).isFile()) {
+        if (isUnion) filesOut.push(this.fileEntry(repoRel, relDir, absPath, entry, relDir));
+        continue;
+      }
+
       const excludes = entry.exclude ?? [];
       for (const rel of walkFiles(absPath)) {
         const full = path.join(absPath, rel);
@@ -260,7 +294,8 @@ export class SyncCore {
     full: string,
     entry: DirRule,
     localPath: string,
-    linePrefix?: string
+    linePrefix?: string,
+    keyStyle?: "prefix" | "option"
   ): ManifestFile {
     const out: ManifestFile = {
       path: rel,
@@ -272,6 +307,7 @@ export class SyncCore {
       owner: entry.owner ?? "both",
     };
     if (linePrefix) out.linePrefix = linePrefix;
+    if (keyStyle) out.keyStyle = keyStyle;
     return out;
   }
 
@@ -302,14 +338,19 @@ export class SyncCore {
     return { kind: "not-union-tier", dest: null, entry: null };
   }
 
-  private static mergeKeyLines(existingPath: string, payload: Buffer, prefix: string): { lines: number; changed: boolean } {
+  private static mergeKeyLines(
+    existingPath: string,
+    payload: Buffer,
+    prefix: string,
+    style: "prefix" | "option" = "prefix"
+  ): { lines: number; changed: boolean } {
     const order: string[] = [];
     const current = new Map<string, string>();
     if (fs.existsSync(existingPath)) {
       try {
         for (const raw of fs.readFileSync(existingPath, "utf-8").split(/\r?\n/)) {
           const line = raw.replace(/\r$/, "");
-          const key = keyOf(line, prefix);
+          const key = keyOf(line, prefix, style);
           if (key === null) continue;
           if (!current.has(key)) order.push(key);
           current.set(key, line);
@@ -320,7 +361,7 @@ export class SyncCore {
     }
     for (const raw of payload.toString("utf-8").split(/\r?\n/)) {
       const line = raw.replace(/\r$/, "").trim();
-      const key = keyOf(line, prefix);
+      const key = keyOf(line, prefix, style);
       if (key === null) continue;
       if (!current.has(key)) order.push(key);
       current.set(key, line);
@@ -367,7 +408,8 @@ export class SyncCore {
         const { lines, changed } = SyncCore.mergeKeyLines(
           target,
           m.buffer,
-          entry!.linePrefix ?? "key_"
+          entry!.linePrefix ?? "key_",
+          entry!.keyStyle ?? "prefix"
         );
         keyLines += lines;
         if (!changed) rejected.push({ path: m.name, reason: "no-key-lines" });

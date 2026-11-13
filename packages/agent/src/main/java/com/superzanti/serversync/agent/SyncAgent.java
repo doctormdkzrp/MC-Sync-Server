@@ -223,7 +223,7 @@ public class SyncAgent {
         int unionDownloaded = runner.getDownloaded() - authoritativeDownloaded;
         int unionFailed = runner.getFailed() - authoritativeFailed;
 
-        mergeOptions(current, manifest, instance, http, log);
+        mergeKeyRules(current, manifest, instance, http, log);
 
         runner.cleanupTemp();
 
@@ -311,20 +311,28 @@ public class SyncAgent {
             }
             if (rule.isUnion() && "union".equalsIgnoreCase(rule.mode)) {
                 session.unionRules.add(rule);
-            } else if ("line-union".equalsIgnoreCase(rule.mode)) {
-                if (session.optionsRule == null) {
-                    session.optionsRule = rule;
-                }
+            } else if (rule.isLineUnion()) {
+                session.keyRules.add(rule);
             }
         }
     }
 
-    private static void mergeOptions(SyncSession session, Manifest manifest, Path instance,
-                                     SyncHttp http, AgentLog log) {
-        DirRule rule = session.optionsRule;
-        if (rule == null) {
-            return;
+    /**
+     * 「按项合并」：把服务端那份按键行/配置项合并进本地文件。命中多少条规则就合多少个文件
+     * （options.txt 之外，config 里被选成「按项合并」的单个配置文件也走这里）。
+     */
+    private static void mergeKeyRules(SyncSession session, Manifest manifest, Path instance,
+                                      SyncHttp http, AgentLog log) {
+        for (DirRule rule : session.keyRules) {
+            if (rule == null) {
+                continue;
+            }
+            mergeOneKeyRule(rule, manifest, instance, http, log);
         }
+    }
+
+    private static void mergeOneKeyRule(DirRule rule, Manifest manifest, Path instance,
+                                        SyncHttp http, AgentLog log) {
         ManifestFile keyFile = null;
         for (ManifestFile file : manifest.files) {
             if (file != null && file.dir != null && file.dir.equals(rule.path)) {
@@ -333,31 +341,32 @@ public class SyncAgent {
             }
         }
         if (keyFile == null) {
-            log.info("options key file not present in manifest, skipped");
+            log.info(rule.path + ": key file not present in manifest, skipped");
             return;
         }
         byte[] bytes = http.fetchBytes(keyFile.path);
         if (bytes == null) {
-            log.warn("options key file download failed, skipped: " + keyFile.path);
+            log.warn(rule.path + ": key file download failed, skipped: " + keyFile.path);
             return;
         }
         String localName = localRoot(rule);
         if (localName == null || localName.isEmpty()) {
-            log.warn("options local path is empty, skipped");
+            log.warn(rule.path + ": local path is empty, skipped");
             return;
         }
         Path local = resolveLocal(instance, localName);
         if (local == null) {
-            log.warn("options local path is unsafe, skipped: " + localName);
+            log.warn(rule.path + ": local path is unsafe, skipped: " + localName);
             return;
         }
-        OptionsKeyMerger.Result result = OptionsKeyMerger.merge(local, bytes, rule.linePrefix, log);
+        String style = rule.keyStyle != null && !rule.keyStyle.isEmpty() ? rule.keyStyle : keyFile.keyStyle;
+        OptionsKeyMerger.Result result = OptionsKeyMerger.merge(local, bytes, rule.linePrefix, style, log);
         if (result.created) {
-            log.info("options.txt created with " + result.keyLines + " server key lines");
+            log.info(localName + " created with " + result.keyLines + " server key lines");
         } else if (result.changed) {
-            log.info("options.txt merged, " + result.keyLines + " key lines");
+            log.info(localName + " merged, " + result.keyLines + " key lines");
         } else {
-            log.info("options.txt unchanged (" + result.keyLines + " key lines)");
+            log.info(localName + " unchanged (" + result.keyLines + " key lines)");
         }
     }
 
@@ -422,13 +431,27 @@ public class SyncAgent {
 
     private static List<SyncPlanner.LocalFile> listLocalFiles(Path instance, Path dirRoot, boolean withHash, AgentLog log) {
         List<SyncPlanner.LocalFile> out = new ArrayList<>();
-        if (dirRoot == null || !Files.isDirectory(dirRoot)) {
+        if (dirRoot == null) {
             return out;
         }
-        try (Stream<Path> stream = Files.walk(dirRoot)) {
-            Iterator<Path> iterator = stream.filter(Files::isRegularFile).iterator();
-            while (iterator.hasNext()) {
-                Path file = iterator.next();
+        // 单文件级别的 union 规则：根是文件本身，直接当一条记录。
+        boolean singleFile = Files.isRegularFile(dirRoot);
+        if (!singleFile && !Files.isDirectory(dirRoot)) {
+            return out;
+        }
+        List<Path> targets = new ArrayList<>();
+        try {
+            if (singleFile) {
+                targets.add(dirRoot);
+            } else {
+                try (Stream<Path> stream = Files.walk(dirRoot)) {
+                    Iterator<Path> iterator = stream.filter(Files::isRegularFile).iterator();
+                    while (iterator.hasNext()) {
+                        targets.add(iterator.next());
+                    }
+                }
+            }
+            for (Path file : targets) {
                 try {
                     String rel = instance.relativize(file).toString().replace(File.separatorChar, '/');
                     long size = Files.size(file);

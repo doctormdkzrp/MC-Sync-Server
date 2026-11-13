@@ -69,6 +69,7 @@ public class Manifest {
         rule.mode = getString(object, "mode", "");
         rule.perAccount = getBoolean(object, "perAccount", false);
         rule.linePrefix = getString(object, "linePrefix", "");
+        rule.keyStyle = getString(object, "keyStyle", "");
         return rule;
     }
 
@@ -78,6 +79,7 @@ public class Manifest {
         file.dir = getString(object, "dir", "");
         file.localPath = getString(object, "localPath", "");
         file.linePrefix = getString(object, "linePrefix", "");
+        file.keyStyle = getString(object, "keyStyle", "");
         file.size = getLong(object, "size", -1);
         file.sha256 = getString(object, "sha256", "");
         file.tier = getString(object, "tier", "");

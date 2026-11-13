@@ -43,12 +43,31 @@
 
 | 方法 | 路径 | 请求 | 回应 |
 |---|---|---|---|
-| GET | `/api/config/tree` | — | `{"entries":[{"path":"config/x.cfg","name":"x.cfg","size":N,"mtime":..}]}` |
+| GET | `/api/config/tree` | `?path=<仓库相对目录，可省>` | `{"path":"config/gtnh","entries":[{"path":"config/gtnh/x.cfg","name":"x.cfg","isDir":false,"size":N,"mtime":"ISO","strategy":"shared|union|line-union","strategyInherited":false,"linePrefix":"","keyStyle":"prefix|option"},{"path":"config/gtnh/sub","name":"sub","isDir":true,"size":0,"mtime":null,"strategy":"union","strategyInherited":true}]}` |
 | GET | `/api/config/file` | `?path=config/x.cfg` | `{"path":..,"content":"...","size":N,"mtime":..,"binary":false}` |
 | PUT | `/api/config/file` | `{"path":"config/x.cfg","content":"...","note"?}` | `{"ok":true,"historyId":"..."}` |
+| GET | `/api/config/strategy` | — | `{"overrides":[{"path":"config/Waila.cfg","mode":"line-union","linePrefix":"","keyStyle":"option"}],"dirs":[...生效的目录规则...],"overridableDirs":["mods","config","resourcepacks","scripts"]}` |
+| PUT | `/api/config/strategy` | `{"path":"config/Waila.cfg","mode":"shared|union|line-union","linePrefix"?,"keyStyle"?}` | `{"ok":true,"overrides":[...],"dirs":[...],"seeded":{"profiles":["Fgod"],"files":2},"removed":{...}|null}` |
 
+- **目录树按目录懒加载**：不带 `path` 只返回各 config 目录**顶层**的直接子项；带 `path` 返回该目录的**直接子项**（不递归）。前端点开一级才拉一级——config 全量 1.5 万文件，一次递归读全树要几十秒。
+  - `isDir=true` 的项可以再带 `path` 展开；目录不给 `mtime`（列表时不做 stat，省上万次系统调用）。
+  - 目录排序：目录在前、再按名字。
+  - 出错：400（`path` 不在 config 目录下 / 不是目录 / 非法路径）、404（没有这个目录）。
 - 只允许改 `config/` 下的文本文件（含 service config 目录，见配置里的 `config_dirs`）。
 - 保存前自动留旧版（进历史）；二进制/超大文件（>2MB）返回 `binary:true` 只读。
+
+### config 同步策略（全服统一 / 每人一份 / 按项合并）
+
+- **`shared`（默认，保持现状）**：不写 override，就是 `config.json` 里那条 `authoritative`+`mirror` 规则→服务端唯一真相，客户端改了会被覆盖回去。
+- **`union`（每人一份）**：给该路径生成一条 `union`+`perAccount` 规则，落到 `profiles/<档案>/<路径>`；各档案各存一份、互不覆盖（客户端本地多出来的文件只跳过不删，退出时上交）。目录和单个文件都可以。
+- **`line-union`（按项合并）**：**只能给单个文件**用。服务端按行取键合并，落到 `profiles/<档案>/<目录>/<名>.key.txt`；客户端把服务端那几行合并进本地文件（别的行原样不动）。
+  - `keyStyle=option`（默认）：行以 `linePrefix` 开头时，键 = **第一个 `=` 之前**那段（没有 `=` 才退回 `:` 之前）——适合 Forge 的 `B:名=值` 和普通 `名=值`；`linePrefix` 留空 = 不限行首。
+  - `keyStyle=prefix`：行以 `linePrefix` 开头时，键 = 第一个 `:` 或 `=` 之前那段（现状 `options.txt` 的 `key_`）；此风格**必须给 linePrefix**。
+  - 取键前先去行首空白（Forge 的 cfg 选项是缩进的）；服务端 `core.ts` 的 `keyOf` 与 agent 的 `OptionsKeyMerger.keyName` 必须保持同一套规则。
+- **生效与落点**：父规则自动把被覆盖的下层写进 `exclude`（`<path>/**`，单文件则排除该文件本身；基准是仓库相对路径），避免同一批文件在清单里出现两次。策略存在管理台数据仓（`meta.json` 的 `strategies`），改完立即 `invalidateManifest()`，不用重启。
+- **切换时铺底**：切到 `union`/`line-union` 时，按**切换前那份全服统一内容**给每个已有档案目录写一份初始副本（`union` 整份复制、`line-union` 抽键行）；只补缺、不覆盖已有文件。改回 `shared` 时 `profiles/` 下的副本留着不删（对同步无影响）。
+- **限制**：不允许嵌套（一条路径的上级或下级已设策略就报 400，上层那条说了算）；顶层目录本身（如 `config`）不能设——只能给它的下层路径设；非「全服统一」类目录（如 `custom`/`serverutilities` 这种 pack 自己管的）不参与。
+
 
 ## 回收站
 
@@ -102,6 +121,9 @@
 | GET | `/api/agent/download` | — | 最新 agent jar 原始字节 |
 
 客户端版本上报：agent 每次 `/manifest` 请求带 `X-Agent-Version` 头 + `?machine=<主机名>`，服务端记下（内存 + 落盘）。
+
+对外两个公开端点（自更新壳用，不走登录）：`GET /agent/version` → `{version,sha256,size,uploadedAt}`；`GET /agent/latest.jar` → jar 字节。
+管理台的「上传并发布」= `POST /api/agent/upload`，**传上去就是对所有客户端发布**（它们下次启动按 sha256 自己换）。
 
 ## 静态与健康
 

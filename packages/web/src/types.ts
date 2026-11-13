@@ -51,8 +51,44 @@ export interface TreeEntry {
 export interface ConfigTreeEntry {
   path: string
   name: string
+  /** 目录项（点开它才去读下面那一级） */
+  isDir: boolean
   size: number
+  /** 目录不给 mtime（省一次系统调用），只有文件有 */
   mtime?: TimeLike
+  /** 同步策略：shared=全服统一（默认）/ union=每人一份 / line-union=按项合并 */
+  strategy?: StrategyMode
+  /** 策略是从上层目录继承来的（不是这一条自己设的） */
+  strategyInherited?: boolean
+  linePrefix?: string
+  keyStyle?: KeyStyle
+}
+
+export type StrategyMode = 'shared' | 'union' | 'line-union'
+/** 按项合并怎么取键：prefix=行以 linePrefix 开头、取第一个 : 或 = 之前；option=取第一个 = 之前 */
+export type KeyStyle = 'prefix' | 'option'
+
+export interface StrategyOverride {
+  path: string
+  mode: Exclude<StrategyMode, 'shared'>
+  linePrefix?: string
+  keyStyle?: KeyStyle
+}
+
+export interface StrategyState {
+  overrides: StrategyOverride[]
+  /** 当前生效的完整目录规则（含被挖洞的父规则） */
+  dirs: Array<Record<string, unknown>>
+  /** 哪些顶层目录允许挑策略（全服统一那一类） */
+  overridableDirs: string[]
+}
+
+export interface StrategyApplyResult {
+  ok: boolean
+  overrides: StrategyOverride[]
+  dirs: Array<Record<string, unknown>>
+  seeded: { profiles: string[]; files: number }
+  removed: StrategyOverride | null
 }
 
 export interface ConfigFile {

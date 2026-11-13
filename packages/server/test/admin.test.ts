@@ -276,6 +276,40 @@ test("config 只允许改 config 目录", async () => {
   assert.equal(res.status, 400);
 });
 
+test("config 树按目录懒加载：顶层不递归，点开才读下一级", async () => {
+  const ctx = await makeCtx();
+  ctx.write("config/a.cfg", "a");
+  ctx.write("config/gtnh/y.cfg", "yy");
+  ctx.write("config/gtnh/deep/x.cfg", "x");
+
+  // 顶层：只有 a.cfg 和 gtnh 目录；gtnh 底下的文件一个都不在
+  const top = await json(ctx, { method: "GET", url: "/api/config/tree" });
+  assert.equal(top.status, 200);
+  assert.deepEqual(top.body.entries.map((e: any) => e.name).sort(), ["a.cfg", "gtnh"]);
+  const gtnh = top.body.entries.find((e: any) => e.name === "gtnh");
+  assert.equal(gtnh.isDir, true);
+  assert.equal(gtnh.path, "config/gtnh");
+  assert.equal(gtnh.mtime, null); // 目录不 stat
+  const a = top.body.entries.find((e: any) => e.name === "a.cfg");
+  assert.equal(a.isDir, false);
+  assert.equal(a.size, 1);
+
+  // 点开一级：只读这一层（deep 目录 + y.cfg），再往里不读
+  const one = await json(ctx, { method: "GET", url: "/api/config/tree?path=config/gtnh" });
+  assert.equal(one.body.path, "config/gtnh");
+  assert.deepEqual(one.body.entries.map((e: any) => e.name).sort(), ["deep", "y.cfg"]);
+
+  const deep = await json(ctx, { method: "GET", url: "/api/config/tree?path=config/gtnh/deep" });
+  assert.deepEqual(deep.body.entries.map((e: any) => e.name), ["x.cfg"]);
+  assert.equal(deep.body.entries[0].path, "config/gtnh/deep/x.cfg");
+  assert.equal(deep.body.entries[0].isDir, false);
+
+  // 越界（不在 config 下）/ 不存在 / 不是目录
+  assert.equal((await json(ctx, { method: "GET", url: "/api/config/tree?path=mods" })).status, 400);
+  assert.equal((await json(ctx, { method: "GET", url: "/api/config/tree?path=config/nope" })).status, 404);
+  assert.equal((await json(ctx, { method: "GET", url: "/api/config/tree?path=config/a.cfg" })).status, 400);
+});
+
 test("其它目录：列目录 / 树 / 上传 / 删除", async () => {
   const ctx = await makeCtx();
   ctx.write("resourcepacks/MyPack.zip", "pk");
@@ -429,4 +463,264 @@ test("readJarMeta 能从 mcmod.info 兜底（1.7.10 Forge 常见）", () => {
   assert.equal(m.name, "GT New Horizons");
   assert.equal(m.desc, "困难整合包");
   assert.equal(m.source, "mcmod.info");
+});
+
+// ---------------------------------------------------------------------------
+// 「全服统一 / 每人一份 / 按项合并」策略
+// ---------------------------------------------------------------------------
+
+function writeOctal(header: Buffer, offset: number, length: number, value: number): void {
+  header.write(value.toString(8).padStart(length - 1, "0"), offset, "ascii");
+  header[offset + length - 1] = 0;
+}
+
+function ustarHeader(name: string, size: number): Buffer {
+  const header = Buffer.alloc(512);
+  const nameBytes = Buffer.from(name, "utf-8");
+  if (nameBytes.length <= 100) nameBytes.copy(header, 0);
+  else {
+    const idx = name.lastIndexOf("/");
+    Buffer.from(name.slice(idx + 1), "utf-8").copy(header, 0);
+    Buffer.from(name.slice(0, idx), "utf-8").copy(header, 345);
+  }
+  writeOctal(header, 100, 8, 0o644);
+  writeOctal(header, 108, 8, 0);
+  writeOctal(header, 116, 8, 0);
+  writeOctal(header, 124, 12, size);
+  writeOctal(header, 136, 12, 0);
+  header[156] = 0x30;
+  header.write("ustar", 257, "ascii");
+  header[262] = 0;
+  header.write("00", 263, "ascii");
+  for (let i = 148; i < 156; i++) header[i] = 0x20;
+  let sum = 0;
+  for (const b of header) sum += b;
+  header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
+  return header;
+}
+
+function makeTarGz(entries: Record<string, Buffer | string>): Buffer {
+  const blocks: Buffer[] = [];
+  for (const [name, data] of Object.entries(entries)) {
+    const buf = typeof data === "string" ? Buffer.from(data) : data;
+    blocks.push(ustarHeader(name, buf.length), buf);
+    const pad = (512 - (buf.length % 512)) % 512;
+    if (pad) blocks.push(Buffer.alloc(pad));
+  }
+  blocks.push(Buffer.alloc(512), Buffer.alloc(512));
+  return zlib.gzipSync(Buffer.concat(blocks));
+}
+
+async function putStrategy(ctx: Ctx, payload: any): Promise<{ status: number; body: any }> {
+  return json(ctx, { method: "PUT", url: "/api/config/strategy", payload });
+}
+
+async function manifestOf(ctx: Ctx, profile?: string): Promise<any> {
+  const url = profile ? `/manifest?profile=${profile}` : "/manifest";
+  const res = await ctx.app.inject({ method: "GET", url, headers: { "x-sync-token": "submit-token" } });
+  assert.equal(res.statusCode, 200);
+  return res.json();
+}
+
+async function submitTar(ctx: Ctx, entries: Record<string, string>, profile?: string): Promise<any> {
+  const url = profile ? `/submit?profile=${profile}` : "/submit";
+  const res = await ctx.app.inject({
+    method: "POST",
+    url,
+    headers: { "x-sync-token": "submit-token", "content-type": "application/gzip" },
+    payload: makeTarGz(entries),
+  });
+  assert.equal(res.statusCode, 200);
+  return res.json();
+}
+
+const WAILA = "B:showOreDictTooltip=true\nI:waila.cfg.posx=0\nS:name=waila\n";
+
+test("策略：单文件设「每人一份」→ 父规则挖洞、清单落到 profiles/<档案>/、铺底只补缺", async () => {
+  const ctx = await makeCtx();
+  ctx.write("config/Waila.cfg", WAILA);
+  ctx.write("config/gtnh/y.cfg", "yy");
+  fs.mkdirSync(path.join(ctx.repo, "profiles", "Fgod"), { recursive: true });
+
+  // 默认：全服统一
+  const before = await json(ctx, { method: "GET", url: "/api/config/tree" });
+  assert.equal(before.body.entries.find((e: any) => e.name === "Waila.cfg").strategy, "shared");
+  const m0 = await manifestOf(ctx);
+  assert.ok(m0.files.some((f: any) => f.path === "config/Waila.cfg"));
+  assert.ok(!m0.files.some((f: any) => f.dir === "config/Waila.cfg"));
+
+  const put = await putStrategy(ctx, { path: "config/Waila.cfg", mode: "union" });
+  assert.equal(put.status, 200);
+  assert.equal(put.body.seeded.files, 1);
+  assert.deepEqual(put.body.seeded.profiles, ["Fgod"]);
+  // 父规则被挖洞 + 新规则落在 config/Waila.cfg
+  const parent = put.body.dirs.find((d: any) => d.path === "config");
+  assert.deepEqual(parent.exclude, ["config/Waila.cfg"]);
+  const rule = put.body.dirs.find((d: any) => d.path === "config/Waila.cfg");
+  assert.equal(rule.mode, "union");
+  assert.equal(rule.perAccount, true);
+  assert.equal(rule.tier, "union");
+  // 铺底：按切换前那份内容给已有档案复制一份
+  assert.equal(ctx.read("profiles/Fgod/config/Waila.cfg").toString(), WAILA);
+
+  const mf = await manifestOf(ctx, "Fgod");
+  assert.ok(!mf.files.some((f: any) => f.path === "config/Waila.cfg"), "统一那份不该再下发");
+  const uf = mf.files.find((f: any) => f.dir === "config/Waila.cfg");
+  assert.equal(uf.path, "profiles/Fgod/config/Waila.cfg");
+  assert.equal(uf.localPath, "config/Waila.cfg");
+  assert.equal(uf.tier, "union");
+
+  // 树上能看到：自己设的 vs 继承来的
+  const after = await json(ctx, { method: "GET", url: "/api/config/tree" });
+  const w = after.body.entries.find((e: any) => e.name === "Waila.cfg");
+  assert.equal(w.strategy, "union");
+  assert.equal(w.strategyInherited, false);
+  const dir = await json(ctx, { method: "GET", url: "/api/config/tree?path=config" });
+  assert.equal(dir.status, 200);
+
+  // 改回全服统一：规则回到基础集合
+  const back = await putStrategy(ctx, { path: "config/Waila.cfg", mode: "shared" });
+  assert.equal(back.status, 200);
+  assert.deepEqual(back.body.overrides, []);
+  assert.equal(back.body.removed.mode, "union");
+  assert.deepEqual(back.body.dirs.find((d: any) => d.path === "config").exclude, []);
+  const m2 = await manifestOf(ctx);
+  assert.ok(m2.files.some((f: any) => f.path === "config/Waila.cfg"));
+});
+
+test("策略：目录设「每人一份」→ 整目录挖洞 + 该目录下文件都在各档案那份里", async () => {
+  const ctx = await makeCtx();
+  ctx.write("config/NEI/client.cfg", "inventory.hidden=false\n");
+  ctx.write("config/NEI/handlers.cfg", "x=1\n");
+  ctx.write("config/other.cfg", "o=1\n");
+
+  const put = await putStrategy(ctx, { path: "config/NEI", mode: "union" });
+  assert.equal(put.status, 200);
+  assert.deepEqual(put.body.dirs.find((d: any) => d.path === "config").exclude, ["config/NEI/**"]);
+
+  // 档案还没有副本时：清单里这个目录一个文件都没有（客户端保留本地那份，退出时上交）
+  const mfEmpty = await manifestOf(ctx, "pxtwocat");
+  assert.ok(!mfEmpty.files.some((f: any) => f.dir === "config/NEI"));
+  assert.ok(mfEmpty.files.some((f: any) => f.path === "config/other.cfg"), "同目录下别的文件照旧统一下发");
+
+  // 真实场景：档案已存在 → 切策略时已铺底（或客户端上交过一次），清单里就是 profiles/<档案>/config/NEI/...
+  fs.mkdirSync(path.join(ctx.repo, "profiles", "Fgod", "config", "NEI"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ctx.repo, "profiles", "Fgod", "config", "NEI", "client.cfg"),
+    "inventory.hidden=true\n"
+  );
+  const mf = await manifestOf(ctx, "Fgod");
+  const nei = mf.files.find((f: any) => f.dir === "config/NEI" && f.localPath === "config/NEI/client.cfg");
+  assert.equal(nei.path, "profiles/Fgod/config/NEI/client.cfg");
+  assert.equal(nei.tier, "union");
+  assert.ok(!mf.files.some((f: any) => f.path === "config/NEI/client.cfg"));
+
+  // 上交：union 目录照收
+  const obj = await submitTar(ctx, { "config/NEI/client.cfg": "inventory.hidden=true\n" }, "Fgod");
+  assert.ok(obj.accepted.includes("config/NEI/client.cfg"));
+  assert.deepEqual(obj.rejected, []);
+  assert.equal(ctx.read("profiles/Fgod/config/NEI/client.cfg").toString(), "inventory.hidden=true\n");
+});
+
+test("策略：单文件设「按项合并」→ 各档案一份 .key.txt，上交按键行逐项合并、别的项不丢", async () => {
+  const ctx = await makeCtx();
+  const orig = "inventory.hidden=false\ngui.scale=2\nnotAKeyLine\n";
+  ctx.write("config/NEI/client.cfg", orig);
+  fs.mkdirSync(path.join(ctx.repo, "profiles", "default"), { recursive: true });
+
+  const put = await putStrategy(ctx, {
+    path: "config/NEI/client.cfg",
+    mode: "line-union",
+    linePrefix: "",
+    keyStyle: "option",
+  });
+  assert.equal(put.status, 200);
+  const rule = put.body.dirs.find((d: any) => d.path === "config/NEI/client.cfg");
+  assert.equal(rule.mode, "line-union");
+  assert.equal(rule.keyStyle, "option");
+  // 铺底：把「键行」抽成 .key.txt（嵌套路径保留目录）
+  assert.equal(
+    ctx.read("profiles/default/config/NEI/client.key.txt").toString(),
+    "inventory.hidden=false\ngui.scale=2\n"
+  );
+
+  const mf = await manifestOf(ctx, "default");
+  const entry = mf.files.find((f: any) => f.dir === "config/NEI/client.cfg");
+  assert.equal(entry.path, "profiles/default/config/NEI/client.key.txt");
+  assert.equal(entry.localPath, "config/NEI/client.cfg");
+  assert.equal(entry.keyStyle, "option");
+  assert.equal(entry.linePrefix, undefined); // 空前缀不下发
+
+  // 上交：只改一项，另一项与新增项都要在（逐项合并）
+  const obj = await submitTar(ctx, { "config/NEI/client.cfg": "inventory.hidden=true\nnewthing=5\n" }, "default");
+  assert.ok(obj.accepted.includes("config/NEI/client.cfg"));
+  assert.equal(obj.keyLines, 3); // 合并结果里一共 3 个键（原有的两项 + 新增的一项）
+  const merged = ctx.read("profiles/default/config/NEI/client.key.txt").toString();
+  assert.ok(merged.includes("inventory.hidden=true"));
+  assert.ok(merged.includes("gui.scale=2"));
+  assert.ok(merged.includes("newthing=5"));
+  assert.ok(!merged.includes("notAKeyLine"));
+  assert.equal(ctx.read("config/NEI/client.cfg").toString(), orig, "统一那份不动");
+
+  // 再来一轮：第一轮的项还在
+  await submitTar(ctx, { "config/NEI/client.cfg": "gui.scale=3\n" }, "default");
+  const merged2 = ctx.read("profiles/default/config/NEI/client.key.txt").toString();
+  assert.ok(merged2.includes("gui.scale=3"));
+  assert.ok(merged2.includes("newthing=5"));
+});
+
+test("策略：Forge 的 B:名=值 也能按项合并（keyStyle=option 取第一个 = 之前）", async () => {
+  const ctx = await makeCtx();
+  ctx.write("config/Waila.cfg", "B:showOreDictTooltip=true\nI:posx=0\nB:other=false\n");
+  fs.mkdirSync(path.join(ctx.repo, "profiles", "default"), { recursive: true });
+  const put = await putStrategy(ctx, { path: "config/Waila.cfg", mode: "line-union" });
+  assert.equal(put.status, 200);
+  assert.equal(put.body.dirs.find((d: any) => d.path === "config/Waila.cfg").keyStyle, "option");
+  const obj = await submitTar(ctx, { "config/Waila.cfg": "B:other=true\n" });
+  assert.equal(obj.keyLines, 3);
+  const merged = ctx.read("profiles/default/config/Waila.key.txt").toString();
+  assert.ok(merged.includes("B:other=true"), merged);
+  assert.ok(!merged.includes("B:other=false"));
+  assert.ok(merged.includes("B:showOreDictTooltip=true"), merged);
+  assert.ok(merged.includes("I:posx=0"), merged);
+});
+
+test("策略校验：目录不能按项合并、不能嵌套、只能在全服统一目录下、路径必须存在", async () => {
+  const ctx = await makeCtx();
+  ctx.write("config/gtnh/y.cfg", "y");
+  ctx.write("config/gtnh/deep/x.cfg", "x");
+
+  assert.equal((await putStrategy(ctx, { path: "config/gtnh", mode: "line-union" })).status, 400);
+  assert.equal((await putStrategy(ctx, { path: "mods/AAA.jar", mode: "union" })).status, 400);
+  assert.equal((await putStrategy(ctx, { path: "config/nope.cfg", mode: "union" })).status, 400);
+  assert.equal((await putStrategy(ctx, { path: "config", mode: "union" })).status, 400); // 不能把整个 config 变各人各样
+  assert.equal((await putStrategy(ctx, { path: "config/gtnh/y.cfg", mode: "bad" })).status, 400);
+
+  // 自上而下：父目录先设，子文件再设 → 拒绝
+  assert.equal((await putStrategy(ctx, { path: "config/gtnh", mode: "union" })).status, 200);
+  const nested = await putStrategy(ctx, { path: "config/gtnh/deep/x.cfg", mode: "union" });
+  assert.equal(nested.status, 400);
+  assert.match(nested.body.error, /上层/);
+  // 自下而上：子文件先设，父目录再设 → 拒绝
+  const ctx2 = await makeCtx();
+  ctx2.write("config/gtnh/y.cfg", "y");
+  ctx2.write("config/gtnh/deep/x.cfg", "x");
+  assert.equal((await putStrategy(ctx2, { path: "config/gtnh/deep/x.cfg", mode: "union" })).status, 200);
+  const nested2 = await putStrategy(ctx2, { path: "config/gtnh", mode: "union" });
+  assert.equal(nested2.status, 400);
+  assert.match(nested2.body.error, /底下/);
+});
+
+test("策略：能读到「当前生效的规则」列表（管理台照着显示）", async () => {
+  const ctx = await makeCtx();
+  ctx.write("config/Waila.cfg", "B:x=true\n");
+  await putStrategy(ctx, { path: "config/Waila.cfg", mode: "line-union", linePrefix: "B:", keyStyle: "option" });
+  const st = await json(ctx, { method: "GET", url: "/api/config/strategy" });
+  assert.equal(st.status, 200);
+  assert.equal(st.body.overrides.length, 1);
+  assert.equal(st.body.overrides[0].path, "config/Waila.cfg");
+  assert.deepEqual(st.body.overridableDirs, ["mods", "config", "resourcepacks"]);
+  const rule = st.body.dirs.find((d: any) => d.path === "config/Waila.cfg");
+  assert.equal(rule.linePrefix, "B:");
+  assert.equal(rule.keyStyle, "option");
 });

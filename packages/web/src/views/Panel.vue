@@ -22,6 +22,7 @@
       <router-link class="tab" active-class="on" to="/mods">Mods</router-link>
       <router-link class="tab" active-class="on" to="/config">Config</router-link>
       <router-link class="tab" active-class="on" to="/other">其它目录</router-link>
+      <router-link class="tab" active-class="on" to="/agent">Agent 包</router-link>
       <router-link class="tab" active-class="on" to="/recycle">
         回收站 <span class="pill gray">{{ recycleCount }}</span>
       </router-link>

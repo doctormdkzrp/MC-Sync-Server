@@ -13,6 +13,10 @@ import type {
   RecycleItem,
   RecycleSettings,
   SessionResp,
+  StrategyApplyResult,
+  StrategyMode,
+  KeyStyle,
+  StrategyState,
   SyncPreview,
   TimeLike,
   TreeEntry,
@@ -116,10 +120,21 @@ export const api = {
   deleteDirFile: (path: string) => del<{ ok: boolean; recycleId: string }>(`/dirs/file?path=${q(path)}`),
 
   // —— Config 在线编辑 ——
-  configTree: () => get<{ entries: ConfigTreeEntry[] }>('/config/tree'),
+  // 树按目录懒加载：不传 path = 顶层，传 path = 该目录下的直接子项。
+  configTree: (path?: string) =>
+    get<{ path: string; entries: ConfigTreeEntry[] }>(`/config/tree${qs({ path })}`),
   configFile: (path: string) => get<ConfigFile>(`/config/file?path=${q(path)}`),
   saveConfigFile: (path: string, content: string, note?: string) =>
     put<{ ok: boolean; historyId: string }>('/config/file', { path, content, note }),
+
+  // —— Config 同步策略：全服统一 / 每人一份 / 按项合并 ——
+  configStrategy: () => get<StrategyState>('/config/strategy'),
+  setConfigStrategy: (body: {
+    path: string
+    mode: StrategyMode
+    linePrefix?: string
+    keyStyle?: KeyStyle
+  }) => put<StrategyApplyResult>('/config/strategy', body),
 
   // —— 回收站 ——
   recycle: () => get<{ items: RecycleItem[]; settings: RecycleSettings }>('/recycle'),
