@@ -1,10 +1,73 @@
+# ---- Node / 前端 ----
 node_modules/
 dist/
-*.log
-.env
-.DS_Store
-packages/web/dist/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ---- Java / Gradle ----
 build/
 .gradle/
+hs_err_pid*.log
+replay_pid*.log
+# agent jar 由构建产出，不入库；但 wrapper 的 jar 必须留
 *.jar
 !gradle/wrapper/gradle-wrapper.jar
+!packages/agent/gradle/wrapper/gradle-wrapper.jar
+!packages/agent-bootstrap/gradle/wrapper/gradle-wrapper.jar
+
+# ---- 打包产物 ----
+dist-release/
+release/
+*.tar.gz
+*.zip
+
+# ---- 运行时数据 ----
+# 服务端仓库、快照、管理台数据；这些是部署时才有的东西
+data/
+repo/
+snapshots/
+*.log
+logs/
+
+# ---- 敏感文件 ----
+.env
+.env.*
+!.env.example
+*.token
+*.pem
+*.key
+credentials.*
+*secret*
+*.local.json
+config.local.json
+agent-config.json
+
+# ---- 编辑器 / IDE ----
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+.project
+.classpath
+.settings/
+
+# ---- 操作系统 ----
+.DS_Store
+Thumbs.db
+desktop.ini
+*.lnk
+
+# ---- 临时文件 ----
+*.tmp
+*.bak
+*.orig
+*.rej
+*.part
+tmp/

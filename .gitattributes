@@ -1,0 +1,26 @@
+# 统一换行：仓库里一律存 LF，检出时按平台自动转换。
+# 这样 Windows 上 core.autocrlf 不会再对每个文件报 LF→CRLF 警告，
+# 也不会把 CRLF 提进历史里（.cmd/.ps1 由代码在运行时生成 CRLF，不依赖工作区）。
+* text=auto eol=lf
+
+# 二进制文件不要做任何转换
+*.jar binary
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.zip binary
+*.gz binary
+*.tar binary
+
+# Windows 脚本保持 CRLF 检出生效（开发机上直接能双击跑）
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+
+# shell 脚本必须 LF，否则在 Linux 上会报 bad interpreter
+*.sh text eol=lf
+
+# Gradle wrapper 的 bat 也要 CRLF
+gradlew.bat text eol=crlf
+gradlew text eol=lf
