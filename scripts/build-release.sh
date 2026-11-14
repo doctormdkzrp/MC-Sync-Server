@@ -211,8 +211,13 @@ main() {
 
   # ---- web 产物 ----
   # 优先 zip（Linux/macOS 常见）；没有 zip 时退化：
-  #   * Windows Git Bash 用 PowerShell 的 Compress-Archive；
+  #   * Windows Git Bash 用 PowerShell 的 ZipFile；
   #   * 再不行就打 tar.gz，不静默跳过——产物必须存在。
+  #
+  # 注意不要用 Compress-Archive / ZipFile.CreateFromDirectory：两者在 Windows 上
+  # 都把目录分隔符写成反斜杠，Linux 的 unzip 会报
+  # 「appears to use backslashes as path separators」并解出一批名字里带 `\` 的文件，
+  # 前端就成散装垃圾了。这里逐条 CreateEntryFromFile 并手写正斜杠条目名。
   if [ "${SKIP_WEB}" -eq 0 ]; then
     local zipf="${DIST_DIR}/mc-sync-web-${VERSION_TAG}.zip"
     rm -f "${zipf}"
@@ -222,9 +227,20 @@ main() {
       local src dst
       src="$(cygpath -w "${ROOT_DIR}/packages/web/dist")"
       dst="$(cygpath -w "${zipf}")"
-      powershell -NoProfile -Command \
-        "Compress-Archive -Path '${src}\\*' -DestinationPath '${dst}' -Force" >/dev/null
-      [ -f "${zipf}" ] || die "Compress-Archive 没有产出 ${zipf}"
+      powershell -NoProfile -Command "
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        \$src = '${src}'
+        \$dst = '${dst}'
+        if (Test-Path \$dst) { Remove-Item \$dst -Force }
+        \$zip = [System.IO.Compression.ZipFile]::Open(\$dst, 'Create')
+        try {
+          Get-ChildItem -Path \$src -Recurse -File | ForEach-Object {
+            \$rel = \$_.FullName.Substring(\$src.Length + 1).Replace('\\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(\$zip, \$_.FullName, \$rel)
+          }
+        } finally { \$zip.Dispose() }
+      " >/dev/null
+      [ -f "${zipf}" ] || die "PowerShell 没有产出 ${zipf}"
     else
       zipf="${DIST_DIR}/mc-sync-web-${VERSION_TAG}.tar.gz"
       tar -czf "${zipf}" -C packages/web/dist .
