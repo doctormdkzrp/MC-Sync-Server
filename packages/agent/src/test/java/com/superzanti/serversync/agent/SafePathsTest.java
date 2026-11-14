@@ -61,10 +61,18 @@ public class SafePathsTest {
     void resolveWithinRejectsEscapes(@TempDir Path instance) {
         assertNull(SafePaths.resolveWithin(instance, "../outside.txt"));
         assertNull(SafePaths.resolveWithin(instance, "a/../../outside.txt"));
-        assertNull(SafePaths.resolveWithin(instance, "/etc/passwd"));
-        assertNull(SafePaths.resolveWithin(instance, "C:\\Windows\\win.ini"));
         assertNull(SafePaths.resolveWithin(instance, ""));
         assertNull(SafePaths.resolveWithin(instance, null));
+
+        // 绝对路径要按本平台的口径验：Unix 上 "C:\Windows\win.ini" 只是个普通文件名，
+        // 不是绝对路径，拿它断言「必须拒绝」在 Linux CI 上必然失败。
+        Path outside = instance.getRoot().resolve("etc").resolve("passwd");
+        assertNull(SafePaths.resolveWithin(instance, outside.toString()));
+
+        if (SafePaths.isWindows()) {
+            assertNull(SafePaths.resolveWithin(instance, "C:\\Windows\\win.ini"));
+            assertNull(SafePaths.resolveWithin(instance, "D:\\outside.txt"));
+        }
     }
 
     @Test
@@ -143,13 +151,22 @@ public class SafePathsTest {
     @Test
     @DisplayName("Prefix comparison follows the platform case rules")
     void startsWithCanonicalIsCaseAware() {
-        Path base = java.nio.file.Paths.get("C:\\instances\\GTNH");
-        assertTrue(SafePaths.startsWithCanonical(java.nio.file.Paths.get("C:\\instances\\GTNH\\mods\\a.jar"), base));
         if (SafePaths.isWindows()) {
+            Path base = java.nio.file.Paths.get("C:\\instances\\GTNH");
+            assertTrue(SafePaths.startsWithCanonical(
+                java.nio.file.Paths.get("C:\\instances\\GTNH\\mods\\a.jar"), base));
             assertTrue(SafePaths.startsWithCanonical(
                 java.nio.file.Paths.get("c:\\instances\\gtnh\\mods\\a.jar"), base));
+            assertFalse(SafePaths.startsWithCanonical(
+                java.nio.file.Paths.get("C:\\instances\\GTNH2\\a.jar"), base), "同前缀不同目录不能算子路径");
+            return;
         }
+        Path base = java.nio.file.Paths.get("/srv/instances/GTNH");
+        assertTrue(SafePaths.startsWithCanonical(
+            java.nio.file.Paths.get("/srv/instances/GTNH/mods/a.jar"), base));
         assertFalse(SafePaths.startsWithCanonical(
-            java.nio.file.Paths.get("C:\\instances\\GTNH2\\a.jar"), base), "同前缀不同目录不能算子路径");
+            java.nio.file.Paths.get("/srv/instances/GTNH2/a.jar"), base), "同前缀不同目录不能算子路径");
+        assertFalse(SafePaths.startsWithCanonical(
+            java.nio.file.Paths.get("/srv/instances/gtnh/mods/a.jar"), base), "Unix 路径大小写敏感");
     }
 }
