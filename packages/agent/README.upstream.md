@@ -110,7 +110,8 @@ packages/agent/build/libs/gtnh-sync-agent.jar
 不启动游戏也能对齐一轮，两种办法：
 
 1. 命令行：`java -jar gtnh-sync-agent.jar sync --config .\agent-config.json`（见 `README.md`）；
-2. 老办法：拿一个 JVM 直接把 agent 挂上跑 `-version`（agent 在 premain 里发起同步，JVM 随即退出）。
+2. 或者拿一个 JVM 直接把 agent 挂上跑 `-version`（agent 在 premain 里发起同步，JVM 随即退出）。
+   这条会走完整的启动与退出流程，因此也会触发退出上交。
 
 在 Prism 的 RFB 启动链下真机验证过的命令（`java`/`rfb` 路径按本机改）：
 

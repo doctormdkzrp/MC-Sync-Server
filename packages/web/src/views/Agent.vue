@@ -35,7 +35,7 @@
     <div class="panel">
       <div class="bar">
         <b style="font-size: 13.5px">装到客户端</b>
-        <span class="muted">—— 把命令原样贴到目标机器上跑，装完游戏启动前会自动同步一次</span>
+        <span class="muted">—— 下面的脚本走预启动命令这条路；要「退出时上交」得改用 -javaagent，见页尾说明</span>
         <span style="flex: 1"></span>
         <el-radio-group v-model="os" size="small">
           <el-radio-button value="windows">Windows</el-radio-button>
@@ -49,6 +49,8 @@
           <p class="note" style="margin: 4px 0 8px">
             在目标机器上按下面的方式执行。脚本会下载 <span class="mono">latest.jar</span>、写好
             <span class="mono">agent-config.json</span>、再把预启动脚本一起放到实例目录里。
+            它装的是预启动命令这条路：只对齐，不上交，也<b>不会</b>去改
+            <span class="mono">instance.cfg</span> 的 JVM 参数。
           </p>
           <div class="row" style="margin-bottom: 6px">
             <span class="muted">目标机器上执行：</span>
@@ -62,8 +64,8 @@
 
         <el-tab-pane label="预启动脚本" name="prelaunch">
           <p class="note" style="margin: 4px 0 8px">
-            已经自己装过 agent 的话，只需要这个：游戏启动前跑一次增量同步。脚本<b>不会挡住游戏启动</b>——
-            同步失败也会照常进游戏。
+            只要一个预启动脚本时用这个：游戏启动前跑一次增量同步。脚本<b>不会挡住游戏启动</b>——
+            同步失败也会照常进游戏。这条接法只拉不推，退出游戏时不会把按键、地图、存档传回服务端。
           </p>
           <div class="row" style="margin-bottom: 6px">
             <span class="muted">放到实例目录（.minecraft 同级或里面都行）后由启动器调用。</span>
@@ -165,6 +167,14 @@
       客户端那边只需要一个自更新壳：它启动时看 <span class="mono">/agent/version</span>，跟自己手上的 jar 不一样就从
       <span class="mono">/agent/latest.jar</span> 拉新的再起游戏。所以「换 agent」这事的唯一入口就是上面这张上传表。
       「删掉记录」只是清掉这一台的上报记录（换机器/重装前后收尾用），<b>不会</b>影响它机器上的文件。
+    </p>
+
+    <p class="note" style="margin-top: 10px">
+      想让客户端在退出游戏时上交按键、地图、存档，只有 <span class="mono">-javaagent</span> 这条路：
+      在启动器的实例设置 → 设置 → Java → JVM 参数里加
+      <span class="mono">-javaagent:&lt;agent jar 路径&gt;=&lt;agent-config.json 路径&gt;</span>，
+      并勾掉「使用全局参数」。这条接法挂在游戏 JVM 上，启动前对齐、JVM 退出时上交，
+      生命周期跟着游戏进程走，不依赖启动器是否执行预启动命令。本页生成的脚本不会替你做这一步。
     </p>
   </section>
 </template>

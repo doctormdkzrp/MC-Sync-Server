@@ -16,10 +16,12 @@ import java.nio.file.Paths;
  *
  * <p>同一个 jar 两种用法：</p>
  * <ul>
- *   <li>{@code -javaagent:gtnh-sync-agent.jar=配置} —— 老用法，由 {@code SyncAgent.premain} 接管，
+ *   <li>{@code -javaagent:gtnh-sync-agent.jar=配置} —— 主用法，由 {@code SyncAgent.premain} 接管。
+ *       挂在游戏 JVM 上：启动前对齐，JVM 退出时由 shutdown hook 上交并集档，
  *       绝不因任何异常挡住游戏启动；</li>
- *   <li>{@code java -jar gtnh-sync-agent.jar sync|init|doctor|version} —— 新用法，
- *       给启动器 prelaunch 脚本和人工排查用，可以有非零退出码。</li>
+ *   <li>{@code java -jar gtnh-sync-agent.jar sync|init|doctor|version} —— 退路，
+ *       给启动器 prelaunch 脚本和人工排查用，可以有非零退出码。
+ *       注意 {@code sync} 跑完即退出进程，不注册 shutdown hook，也就不会上交。</li>
  * </ul>
  *
  * <p>两条路径共用同一套同步实现（{@link SyncAgent#runSyncOnce}），没有第二份逻辑。</p>

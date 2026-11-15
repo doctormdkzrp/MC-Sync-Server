@@ -45,6 +45,10 @@ function crlf(text: string): string {
 /**
  * 预启动包装脚本。Windows 返回 .cmd，Linux/macOS 返回 POSIX sh。
  * 放到 Prism/MultiMC 的「预启动命令」里即可（Windows 填 cmd 路径，Linux 填 sh 路径）。
+ *
+ * <p>这条接法是退路：它调用 agent 的 CLI `sync`，只对齐、不上交。
+ * 需要退出游戏时把按键 / 地图 / 存档传回服务端时，得走 `-javaagent`，
+ * 由 agent 挂在游戏 JVM 上注册 shutdown hook。两件事别混为一谈。</p>
  */
 export function prelaunchScript(os: string, raw: ScriptCtx): string {
   const c = norm(raw);
@@ -130,6 +134,9 @@ exit 0
 /**
  * 一键安装脚本：下载 agent jar + 生成配置 + 放预启动脚本，全程问用户。
  * 与 prelaunch 不同，这里**可以失败退出**（安装失败就该让人看见）。
+ *
+ * <p>它只落预启动命令这一条接法，不改 instance.cfg、不加 `-javaagent`。
+ * 要「退出时上交」，得按输出提示自己去 JVM 参数里加那一行。</p>
  */
 export function installScript(os: string, raw: ScriptCtx): string {
   const c = norm(raw);
@@ -203,11 +210,18 @@ Write-Host "先手动跑一次自检（可选但推荐）：" -ForegroundColor Y
 $doctorCmd = 'java -jar "{0}" doctor --config "{1}"' -f (Join-Path $AgentDir "${c.jarName}"), (Join-Path $AgentDir "${c.configName}")
 Write-Host "  $doctorCmd"
 Write-Host ""
-Write-Host "最后一步（手动，30 秒）：" -ForegroundColor Yellow
-Write-Host "  启动器 -> 实例 -> 设置 -> 自定义命令 -> 预启动命令"
-Write-Host "  填：$prelaunch"
+Write-Host "接入游戏有两种方式，选一种：" -ForegroundColor Yellow
 Write-Host ""
-Write-Host "装好之后每次启动游戏都会先同步一次；同步失败只会写日志，不会拦住启动。" -ForegroundColor Green
+Write-Host "  [推荐] -javaagent：启动前对齐 + 退出时上交（按键 / 地图 / 存档都会传回服务端）"
+Write-Host "    启动器 -> 实例 -> 设置 -> Java -> JVM 参数，勾掉「使用全局参数」，加一行："
+Write-Host ("    -javaagent:{0}={1}" -f (Join-Path $AgentDir "${c.jarName}"), (Join-Path $AgentDir "${c.configName}"))
+Write-Host "    这条接法挂在游戏 JVM 上，生命周期跟着游戏进程走。"
+Write-Host ""
+Write-Host "  [退路] 预启动命令：只对齐，不上交（不会把按键 / 地图 / 存档传回服务端）"
+Write-Host "    启动器 -> 实例 -> 设置 -> 自定义命令 -> 预启动命令"
+Write-Host "    填：$prelaunch"
+Write-Host ""
+Write-Host "本脚本只装好了 jar、配置和预启动脚本，没有改动 JVM 参数。" -ForegroundColor Yellow
 `;
   }
   return `#!/bin/sh
@@ -277,11 +291,19 @@ echo "先手动跑一次自检（可选但推荐）："
 printf '  java -jar "%s" doctor --config "%s"\\n' \\
   "$AGENT_DIR/${c.jarName}" "$AGENT_DIR/${c.configName}"
 echo ""
-echo "最后一步（手动，30 秒）："
-echo "  启动器 -> 实例 -> 设置 -> 自定义命令 -> 预启动命令"
-echo "  填：$AGENT_DIR/prelaunch.sh"
+echo "接入游戏有两种方式，选一种："
 echo ""
-echo "装好之后每次启动游戏都会先同步一次；同步失败只会写日志，不会拦住启动。"
+echo "  [推荐] -javaagent：启动前对齐 + 退出时上交（按键 / 地图 / 存档都会传回服务端）"
+echo "    启动器 -> 实例 -> 设置 -> Java -> JVM 参数，勾掉“使用全局参数”，加一行："
+printf '    -javaagent:%s=%s\\n' \\
+  "$AGENT_DIR/${c.jarName}" "$AGENT_DIR/${c.configName}"
+echo "    这条接法挂在游戏 JVM 上，生命周期跟着游戏进程走。"
+echo ""
+echo "  [退路] 预启动命令：只对齐，不上交（不会把按键 / 地图 / 存档传回服务端）"
+echo "    启动器 -> 实例 -> 设置 -> 自定义命令 -> 预启动命令"
+echo "    填：$AGENT_DIR/prelaunch.sh"
+echo ""
+echo "本脚本只装好了 jar、配置和预启动脚本，没有改动 JVM 参数。"
 `;
 }
 

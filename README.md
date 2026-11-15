@@ -194,6 +194,13 @@ npm start -- --config /opt/mc-sync/config.json
 -javaagent:<agent.jar 路径>=<本机配置文件路径>
 ```
 
+Prism / MultiMC 的落点是实例设置 → 设置 → Java → JVM 参数，勾掉「使用全局参数」。
+写完后 `instance.cfg` 里会多出 `OverrideJavaArgs=true` 与一条 `JvmArgs=-javaagent:` 开头的值。
+
+这条接法是唯一同时具备「启动前对齐」与「退出时上交」的方式。agent 挂在游戏 JVM 上，
+进游戏前跑一次同步，JVM 退出时由 shutdown hook 上交并集档（按键、地图、存档）。
+生命周期跟着游戏进程走，不依赖启动器的预启动命令是否真的被执行。
+
 - agent jar 多机共用；配置 JSON 每台机器一份，因为 `instancePath` 不同。
 - 同一台机器切账号不需要换 jar；agent 读启动器当前账号并匹配对应档案。
 - 配置文件可以由 agent 的 `init` 命令生成，见下一节。
@@ -202,12 +209,17 @@ npm start -- --config /opt/mc-sync/config.json
 引导壳启动时问服务端版本并替换 agent。断网时用本地那份，任何失败都不拦游戏启动。
 详见 [`packages/agent-bootstrap/README.md`](packages/agent-bootstrap/README.md)。
 
-管理台 Agent 包页为每台机器生成安装脚本与预启动脚本，脚本正文由服务端生成，可复制或下载为文件。
-下载文件名是 `install-agent.ps1` / `install-agent.sh` 与 `prelaunch-agent.cmd` / `prelaunch-agent.sh`。
+管理台 Agent 包页为每台机器生成安装脚本，脚本正文由服务端生成，可复制或下载为文件。
+下载文件名是 `install-agent.ps1` / `install-agent.sh`。
+安装脚本目前只落预启动命令这一条路：它下载 agent jar 与配置，再放一个预启动脚本，
+并在输出末尾提示去启动器里填预启动命令。它不改 `instance.cfg`，也不会自动加 `-javaagent`。
+要走 `-javaagent`，按上面几行手改 JVM 参数。
 
 ### agent 命令行
 
-agent 也可以当普通程序调用，适合挂到启动器的启动前命令里。
+启动器不给改 JVM 参数时，agent 也可以当普通程序调用，挂到启动器的启动前命令里。
+这条接法只做对齐，不做上交：`sync` 跑完即退出进程，不注册 shutdown hook，
+按键、地图、存档不会传回服务端。需要上交时用上面的 `-javaagent`。
 
 ```bash
 java -jar gtnh-sync-agent.jar <命令> [选项]
@@ -215,7 +227,7 @@ java -jar gtnh-sync-agent.jar <命令> [选项]
 
 | 命令 | 作用 |
 | --- | --- |
-| `sync` | 执行一次同步后退出，给 Prism / MultiMC 启动前调用 |
+| `sync` | 执行一次同步后退出，给 Prism / MultiMC 的预启动命令调用 |
 | `init` | 生成 agent 配置，不交互 |
 | `doctor` | 只做自检：配置、连通性、权限，不改任何文件 |
 | `version` | 打印版本号 |

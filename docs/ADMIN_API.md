@@ -559,9 +559,15 @@ Content-Type: application/json
 
 脚本内容保证永远以 0 退出，同步失败不影响游戏启动。
 
+脚本调用的是 agent 的 CLI `sync`，只做对齐，不做上交：CLI 跑完即退出进程，不注册 shutdown hook。
+需要退出游戏时上交并集档时，客户端要走 `-javaagent`，那是启动器 JVM 参数的事，与本端点无关。
+
 ### GET /api/agent/install?os=windows
 
 同样返回 `text/plain`。内容是把这个服务地址、令牌与配置一起装好的一次性命令，可直接粘进 PowerShell 或 bash。
+
+脚本只落上面那条预启动命令接法：下载 jar、写配置、取回预启动脚本，然后打印两种接入方式的提示。
+它不改 `instance.cfg`，也不写 `-javaagent`。
 
 ### GET /api/agent
 
