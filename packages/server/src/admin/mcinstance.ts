@@ -61,6 +61,23 @@ export interface ApplyResult {
   message?: string;
 }
 
+/**
+ * 「收进库」的结果（WO-02）。
+ * 只收 plan() 里出现在 skippedRemoves 的路径——也就是服务端实例自有、
+ * 既不会同步下去也不会被删掉的那些文件。收进库之后它们才成为权威内容。
+ */
+export interface AdoptResult {
+  ok: boolean;
+  /** 真正写进仓库的路径 */
+  adopted: string[];
+  /** 仓库里已有同名文件且内容不同，需要 confirm:true 才覆盖 */
+  needsConfirm: string[];
+  /** 仓库里已有同名文件且内容一致，什么都没做 */
+  unchanged: string[];
+  /** 单条失败（路径 + 原因），不影响其它条目 */
+  failed: Array<{ path: string; error: string }>;
+}
+
 function sha256File(p: string): string {
   return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 }
@@ -443,6 +460,88 @@ export class McInstance {
     } catch {}
 
     return { ok: true, added, updated, removed, failed };
+  }
+
+  /**
+   * 把服务端实例自有的文件「收进库」（WO-02）。
+   *
+   * 只接受 plan() 里出现在 skippedRemoves 的路径。这个约束不是形式化的——
+   * 它保证「收进库」永远只发生在那些服务端本来就有、且同步流程明确不会碰的文件上，
+   * 不会有第二条路径能让实例里的任意文件反向污染权威库。
+   *
+   * 覆盖已有内容需要 confirm:true：仓库里那份可能是人工维护的，
+   * 被实例里的运行时文件悄悄顶掉是不可逆的。
+   *
+   * @param planOverride 调用方手上那份 plan（管理台预览弹窗算的那份）。
+   *   不传就用当前实时 plan。传进来的意义是「用户看到的就是他确认的」：
+   *   从看到预览到点按钮之间库可能变过，按实时 plan 判会让用户对不上号。
+   */
+  adopt(relPaths: string[], confirm: boolean, planOverride?: SyncPlan): AdoptResult {
+    const out: AdoptResult = { ok: true, adopted: [], needsConfirm: [], unchanged: [], failed: [] };
+    if (!this.configured) {
+      out.ok = false;
+      out.failed.push({ path: "(实例)", error: "没配置服务端实例路径" });
+      return out;
+    }
+    if (!Array.isArray(relPaths) || relPaths.length === 0) {
+      out.ok = false;
+      out.failed.push({ path: "(请求)", error: "paths 不能为空" });
+      return out;
+    }
+
+    // 只信 plan() 算出来的那份清单：用户看得到什么，就能收什么。
+    // 源路径也照 plan() 的算法还原（按规则的 target 拼），不要拿 instanceRoot 硬拼——
+    // mods/config 可能被单独指到别的目录。
+    const plan = planOverride ?? this.plan();
+    const adoptable = new Map<string, string>();
+    for (const d of plan.dirs) {
+      if (!d.synced) continue;
+      for (const rel of d.skippedRemoves) {
+        adoptable.set(rel ? `${d.path}/${rel}` : d.path, path.join(d.target, ...rel.split("/")));
+      }
+    }
+
+    for (const raw of relPaths) {
+      const rel = normPosix(String(raw ?? ""));
+      if (!rel) {
+        out.failed.push({ path: String(raw ?? ""), error: "路径非法" });
+        continue;
+      }
+      const srcRaw = adoptable.get(rel);
+      if (!srcRaw) {
+        out.failed.push({ path: rel, error: "path not adoptable" });
+        continue;
+      }
+      // 两头都卡住：源在实例侧规则目录内、目标在仓库根内
+      const src = resolveWithin(path.dirname(srcRaw), path.basename(srcRaw));
+      const dst = resolveWithin(this.store.repoRoot, rel);
+      if (src === null || dst === null) {
+        out.failed.push({ path: rel, error: "路径越界" });
+        continue;
+      }
+      try {
+        if (!fs.existsSync(src) || !fs.statSync(src).isFile()) {
+          out.failed.push({ path: rel, error: "实例上找不到这个文件" });
+          continue;
+        }
+        if (fs.existsSync(dst)) {
+          if (sameFile(src, dst)) {
+            out.unchanged.push(rel);
+            continue;
+          }
+          if (!confirm) {
+            out.needsConfirm.push(rel);
+            continue;
+          }
+        }
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        copyKeepTime(src, dst);
+        out.adopted.push(rel);
+      } catch (e: any) {
+        out.failed.push({ path: rel, error: String(e?.message ?? e) });
+      }
+    }
+    return out;
   }
 
   // ---- MCSManager ----

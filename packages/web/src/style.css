@@ -166,3 +166,20 @@ ul.plain li { padding: 4px 0; border-bottom: 1px dashed #eef1f4; }
 .glob-input { width: 110px; }
 .glob-input .el-input__wrapper { padding: 0 6px; }
 
+/* —— 同步预览：服务端自有文件的「收进库」区块 —— */
+.adopt-block {
+  border: 1px solid #e3e7eb;
+  border-radius: 6px;
+  background: #fbfcfd;
+  padding: 8px 10px;
+  margin-top: 8px;
+}
+.adopt-head { cursor: pointer; user-select: none; display: flex; align-items: center; gap: 6px; color: #334155; font-size: 12.5px; }
+.adopt-caret { color: #94a3b8; font-size: 11px; width: 10px; }
+.adopt-actions { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
+.adopt-group { margin-top: 6px; }
+.adopt-dir { font-size: 11.5px; color: #64748b; padding: 2px 0; border-bottom: 1px solid #eef1f4; }
+.adopt-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; font-size: 12.5px; }
+.adopt-item .mono { word-break: break-all; }
+.adopt-item .btn { flex: 0 0 auto; }
+

@@ -37,6 +37,8 @@ import { clientIpOf, requestPathname, safeEqual } from "../netutil.js";
 const COOKIE = "mcsync_admin";
 const MAX_UPLOAD = 512 * 1024 * 1024;
 const TEXT_EDIT_MAX = 2 * 1024 * 1024;
+/** 「收进库」一次最多多少个文件：够用（实例自有的通常几十个），又不至于让人一次性确认几千条。 */
+const ADOPT_LIMIT = 200;
 
 /**
  * 免认证白名单：**精确匹配**。
@@ -889,6 +891,31 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
     });
 
     scope.get("/api/sync/preview", async () => instance.plan());
+
+    // WO-02：把服务端实例自有的文件收进权威库。
+    // 只接受当前 plan() 里出现在 skippedRemoves 的路径，别的一律 400——
+    // 这条约束保证「收进库」只能作用在同步流程明确不碰的那些文件上。
+    scope.post("/api/instance/adopt", async (request, reply) => {
+      const body = (request.body ?? {}) as { paths?: unknown; confirm?: unknown };
+      const paths = body.paths;
+      if (!Array.isArray(paths) || paths.length === 0) {
+        return reply.code(400).send({ error: "paths 必须是非空数组" });
+      }
+      if (paths.length > ADOPT_LIMIT) {
+        return reply.code(400).send({ error: `一次最多收 ${ADOPT_LIMIT} 个文件` });
+      }
+      if (paths.some((p) => typeof p !== "string")) {
+        return reply.code(400).send({ error: "paths 里必须都是字符串" });
+      }
+      const confirm = body.confirm === true;
+      const r = instance.adopt(paths as string[], confirm);
+      // 一个都没成功、且全是因为「不在可收列表里」——那是请求写错了，不是完成了
+      if (r.adopted.length === 0 && r.needsConfirm.length === 0 && r.unchanged.length === 0 && r.failed.length > 0) {
+        return reply.code(400).send({ ...r, ok: false });
+      }
+      if (r.adopted.length > 0) core.bumpVersion("adopt");
+      return { ...r, version: core.version };
+    });
 
     scope.post("/api/sync/apply", async (_request, reply) => {
       const r = instance.apply();

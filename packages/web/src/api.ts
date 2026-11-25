@@ -1,6 +1,7 @@
 // 统一接口封装：fetch + credentials:'include' + 统一错误处理。
 // 路径/字段严格按 docs/ADMIN_API.md。
 import type {
+  AdoptResult,
   AgentInfo,
   AgentLatest,
   ConfigFile,
@@ -219,6 +220,31 @@ export const api = {
   },
   instanceStatus: () => get<InstanceStatus>('/instance/status'),
   instanceRestart: () => post<{ ok: boolean; message: string }>('/instance/restart'),
+  // 收进库：部分失败也要看得见具体哪几条，所以不走 request()（它会整条抛错）
+  adopt: async (paths: string[], confirm = false): Promise<AdoptResult> => {
+    let res: Response
+    try {
+      res = await fetch(`${API_BASE}/instance/adopt`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths, confirm }),
+      })
+    } catch {
+      throw new ApiError(0, '无法连接服务器（网络错误）')
+    }
+    if (res.status === 401) {
+      if (unauthorizedHandler) unauthorizedHandler()
+      throw new ApiError(401, '未登录或登录已过期，请重新登录')
+    }
+    const ctype = res.headers.get('content-type') || ''
+    if (ctype.includes('application/json')) {
+      const data = (await res.json()) as AdoptResult & { error?: string }
+      if (data && typeof data.ok === 'boolean') return data
+      throw new ApiError(res.status, data.error || `请求失败（HTTP ${res.status}）`)
+    }
+    throw new ApiError(res.status, `请求失败（HTTP ${res.status}）`)
+  },
 
   // —— Agent 包与分发 ——
   agent: () => get<AgentInfo>('/agent'),

@@ -11,7 +11,7 @@ import { ServerConfig, DirRule } from "../src/config.js";
 import { SyncCore } from "../src/core.js";
 import { buildApp } from "../src/server.js";
 import { AdminStore } from "../src/admin/store.js";
-import { McInstance } from "../src/admin/mcinstance.js";
+import { McInstance, SyncPlan } from "../src/admin/mcinstance.js";
 import { readJarMeta } from "../src/admin/jarmeta.js";
 
 const ADMIN_TOKEN = "admin-test-token";
@@ -603,6 +603,137 @@ test("WO-03：GET /api/system 返回 version / fingerprint / driftWarning", asyn
   assert.equal(typeof r.body.fingerprintAt, "string");
   assert.ok(r.body.fingerprintAt.length > 0);
   assert.equal(r.body.driftWarning, null, "没有漂移时必须是 null，不能是 undefined 或 {}");
+});
+
+// ---- WO-02：服务端自有文件收进库 ----
+
+/** 造一个「服务端实例 config 目录下多出几个文件」的场景，返回 ctx。 */
+async function makeAdoptCtx(): Promise<Ctx> {
+  const ctx = await makeCtx();
+  ctx.write("config/a.cfg", "a");
+  ctx.write("config/shared.cfg", "from-repo");
+  // 实例侧：repo 里有的两个文件 + 三个 repo 没有的（模组自生成 / 用户游戏内配的）
+  const instConfig = path.join(ctx.tmp, "mcs-config");
+  fs.writeFileSync(path.join(instConfig, "a.cfg"), "a");
+  fs.writeFileSync(path.join(instConfig, "shared.cfg"), "from-instance");
+  fs.mkdirSync(path.join(instConfig, "gtit", "trade"), { recursive: true });
+  fs.writeFileSync(path.join(instConfig, "gtit", "trade", "pages.json"), '{"pages":[]}');
+  fs.mkdirSync(path.join(instConfig, "enderio"), { recursive: true });
+  fs.writeFileSync(path.join(instConfig, "enderio", "PoweredSpawnerConfig_User.json"), "{}");
+  fs.writeFileSync(path.join(instConfig, "server-only.cfg"), "server-only");
+  return ctx;
+}
+
+test("WO-02：收不存在的路径 / 不在 skippedRemoves 的路径 → 400", async () => {
+  const ctx = await makeAdoptCtx();
+
+  // config/shared.cfg 两边都有、内容不同 —— 它在 updates 里，不在 skippedRemoves 里
+  let r = await json(ctx, {
+    method: "POST",
+    url: "/api/instance/adopt",
+    payload: { paths: ["config/shared.cfg"] },
+  });
+  assert.equal(r.status, 400);
+  assert.ok(r.body.failed.some((f: any) => f.error === "path not adoptable"));
+  assert.deepEqual(r.body.adopted, []);
+
+  // 胡乱编一个不存在的路径
+  r = await json(ctx, { method: "POST", url: "/api/instance/adopt", payload: { paths: ["config/nope.cfg"] } });
+  assert.equal(r.status, 400);
+
+  // 空数组 / 非数组
+  r = await json(ctx, { method: "POST", url: "/api/instance/adopt", payload: { paths: [] } });
+  assert.equal(r.status, 400);
+  r = await json(ctx, { method: "POST", url: "/api/instance/adopt", payload: { paths: "config/a.cfg" } });
+  assert.equal(r.status, 400);
+});
+
+test("WO-02：收一个文件 → 仓库里出现，再 preview 就不再是 skippedRemoves", async () => {
+  const ctx = await makeAdoptCtx();
+  const before = await json(ctx, { method: "GET", url: "/api/sync/preview" });
+  assert.ok(before.body.skippedRemoves.includes("config/gtit/trade/pages.json"), "先得在服务端自有清单里");
+  assert.ok(!ctx.exists("config/gtit/trade/pages.json"));
+
+  const r = await json(ctx, {
+    method: "POST",
+    url: "/api/instance/adopt",
+    payload: { paths: ["config/gtit/trade/pages.json"] },
+  });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.adopted, ["config/gtit/trade/pages.json"]);
+  assert.equal(r.body.version, 2, "收进库要发一次版本号");
+
+  assert.ok(ctx.exists("config/gtit/trade/pages.json"), "仓库里必须出现");
+  assert.equal(ctx.read("config/gtit/trade/pages.json").toString(), '{"pages":[]}', "内容要原样");
+
+  const after = await json(ctx, { method: "GET", url: "/api/sync/preview" });
+  assert.ok(!after.body.skippedRemoves.includes("config/gtit/trade/pages.json"), "收完之后不该再列在这里");
+});
+
+/**
+ * 把几个路径强行标成「服务端自有」，用来验证收进库时对「仓库里已有同名文件」的判定。
+ *
+ * 正常流程下 skippedRemoves 里的文件仓库里都没有，所以 needsConfirm 只有在
+ * **竞争**时才出现：用户看到预览之后、点按钮之前，仓库里恰好多了这个文件。
+ * 这里用 planOverride 复现那段时间差（真实场景详见 McInstance.adopt 的注释）。
+ */
+function planWithSkipped(ctx: Ctx, dirPath: string, rels: string[]): SyncPlan {
+  const plan = ctx.instance.plan();
+  const d = plan.dirs.find((x) => x.path === dirPath);
+  if (!d) throw new Error(`plan 里没有 ${dirPath}`);
+  d.skippedRemoves = [...d.skippedRemoves, ...rels];
+  plan.skippedRemoves = [...plan.skippedRemoves, ...rels.map((r) => `${dirPath}/${r}`)];
+  return plan;
+}
+
+test("WO-02：目标已存在且内容不同、confirm=false → needsConfirm，仓库文件不动", async () => {
+  const ctx = await makeAdoptCtx();
+  // 模拟「预览之后仓库里多了这个文件」
+  ctx.write("config/gtit/trade/pages.json", "REPO-VERSION");
+  const plan = planWithSkipped(ctx, "config", ["gtit/trade/pages.json"]);
+
+  const r = ctx.instance.adopt(["config/gtit/trade/pages.json"], false, plan);
+  assert.deepEqual(r.needsConfirm, ["config/gtit/trade/pages.json"]);
+  assert.deepEqual(r.adopted, []);
+  assert.equal(ctx.read("config/gtit/trade/pages.json").toString(), "REPO-VERSION", "没确认就不能覆盖仓库");
+
+  // confirm:true 之后才覆盖
+  const r2 = ctx.instance.adopt(["config/gtit/trade/pages.json"], true, plan);
+  assert.deepEqual(r2.adopted, ["config/gtit/trade/pages.json"]);
+  assert.equal(ctx.read("config/gtit/trade/pages.json").toString(), '{"pages":[]}');
+});
+
+test("WO-02：两边内容相同 → unchanged，不发版本号", async () => {
+  const ctx = await makeAdoptCtx();
+  // 仓库里已有同名同内容的文件（同样模拟预览后的变化）
+  ctx.write("config/enderio/PoweredSpawnerConfig_User.json", "{}");
+  const plan = planWithSkipped(ctx, "config", ["enderio/PoweredSpawnerConfig_User.json"]);
+
+  const before = ctx.core.version;
+  const r = ctx.instance.adopt(["config/enderio/PoweredSpawnerConfig_User.json"], false, plan);
+  assert.deepEqual(r.unchanged, ["config/enderio/PoweredSpawnerConfig_User.json"]);
+  assert.deepEqual(r.adopted, []);
+  assert.equal(ctx.core.version, before, "没有实际写入就不该发号");
+  assert.equal(ctx.read("config/enderio/PoweredSpawnerConfig_User.json").toString(), "{}");
+});
+
+test("WO-02：paths 超过 200 条 → 400", async () => {
+  const ctx = await makeAdoptCtx();
+  const many = Array.from({ length: 201 }, (_, i) => `config/x${i}.cfg`);
+  const r = await json(ctx, { method: "POST", url: "/api/instance/adopt", payload: { paths: many } });
+  assert.equal(r.status, 400);
+  assert.ok(String(r.body.error).includes("200"), `报错要说明上限：${r.body.error}`);
+});
+
+test("WO-02：路径带 .. 或绝对是绝对路径 → 400，仓库里不留东西", async () => {
+  const ctx = await makeAdoptCtx();
+  const bad = ["config/../../etc/passwd", "/etc/passwd", "C:\\Windows\\win.ini", "config/gtit/../../escape.cfg"];
+  for (const p of bad) {
+    const r = await json(ctx, { method: "POST", url: "/api/instance/adopt", payload: { paths: [p], confirm: true } });
+    assert.equal(r.status, 400, `${p} 必须被拒`);
+    assert.deepEqual(r.body.adopted, [], `${p} 不能真的写进去`);
+  }
+  assert.ok(!ctx.exists("escape.cfg"), "越界路径不能在仓库根上留下文件");
 });
 
 test("agent 包上传/查看/下载 + 客户端版本上报", async () => {

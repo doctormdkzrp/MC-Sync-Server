@@ -170,8 +170,32 @@
             <li v-for="f in d.removes" :key="`r-${f}`" class="mono">－ {{ f }}</li>
             <li v-if="!d.adds.length && !d.updates.length && !d.removes.length">（无变化）</li>
           </ul>
-          <div v-if="d.skippedAdds || d.skippedRemoves" class="note">
-            不推实例上没有的 {{ d.skippedAdds }} 个，不动实例独有的 {{ d.skippedRemoves }} 个（只覆盖、不增删）
+          <div v-if="d.skippedAdds.length" class="note">
+            不推实例上没有的 {{ d.skippedAdds.length }} 个（这些位置实例上本来就没有，按规则只覆盖不新增）
+          </div>
+
+          <!-- WO-02：服务端自有的文件，收进库才能成为权威内容 -->
+          <div v-if="d.skippedRemoves.length" class="field adopt-block">
+            <label class="adopt-head" @click="toggleAdopt(d.path)">
+              <span class="adopt-caret">{{ isAdoptOpen(d.path) ? '▾' : '▸' }}</span>
+              服务端自有 {{ d.skippedRemoves.length }} 项 —— 不同步、不删除
+            </label>
+            <div class="note">
+              AI 生成的缓存与你在游戏里改过的数据都在这里。想让所有客户端都拿到，就把它们收进权威库。
+            </div>
+            <div v-if="isAdoptOpen(d.path)">
+              <div class="adopt-actions">
+                <button class="btn sm" :disabled="adopt.busy" @click="adoptAll(d)">全选收进库（{{ d.skippedRemoves.length }}）</button>
+                <span v-if="d.removesBlocked" class="muted">{{ d.removesBlocked }}</span>
+              </div>
+              <div v-for="g in groupAdoptables(d)" :key="`${d.path}-${g.dir}`" class="adopt-group">
+                <div class="adopt-dir mono">{{ g.dir || '（根目录）' }}</div>
+                <div v-for="it in g.items" :key="it.full" class="adopt-item">
+                  <span class="mono">{{ it.rel }}</span>
+                  <button class="btn sm" :disabled="adopt.busy" @click="adoptOne(it.full)">收进库</button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -227,7 +251,7 @@ import { refreshOverview } from '../store'
 import { MOD_TYPE_OPTIONS, fmtBytes, fmtTime, typeMeta } from '../format'
 import { confirmBox, fail, ok, toMessage, warn } from '../ui'
 import HistoryDialog from '../components/HistoryDialog.vue'
-import type { ModItem, ModType, SyncPreview } from '../types'
+import type { DirDiff, ModItem, ModType, SyncPreview } from '../types'
 
 const mods = ref<ModItem[]>([])
 const loading = ref(false)
@@ -522,8 +546,114 @@ async function applySync(): Promise<void> {
   }
 }
 
-async function doRestart(): Promise<void> {
+// —— 收进库（WO-02）——
+const adopt = reactive({
+  busy: false,
+  open: {} as Record<string, boolean>,
+})
+
+function isAdoptOpen(path: string): boolean {
+  return adopt.open[path] === true
+}
+
+function toggleAdopt(path: string): void {
+  adopt.open[path] = !adopt.open[path]
+}
+
+interface AdoptGroup {
+  dir: string
+  items: Array<{ rel: string; full: string }>
+}
+
+/** 按目录分组列出可收项：config/ 下动辄上百个文件，平铺没法看。 */
+function groupAdoptables(d: DirDiff): AdoptGroup[] {
+  const map = new Map<string, AdoptGroup['items']>()
+  for (const rel of d.skippedRemoves) {
+    const full = `${d.path}/${rel}`
+    const cut = rel.lastIndexOf('/')
+    const dir = cut < 0 ? '' : rel.slice(0, cut)
+    if (!map.has(dir)) map.set(dir, [])
+    map.get(dir)!.push({ rel: cut < 0 ? rel : rel.slice(cut + 1), full })
+  }
+  return Array.from(map.entries())
+    .map(([dir, items]) => ({ dir, items: items.sort((a, b) => a.rel.localeCompare(b.rel)) }))
+    .sort((a, b) => a.dir.localeCompare(b.dir))
+}
+
+async function doAdopt(paths: string[]): Promise<void> {
+  adopt.busy = true
   try {
+    const first = await api.adopt(paths, false)
+    const adopted = [...first.adopted]
+    const unchanged = [...first.unchanged]
+    const failed = [...first.failed]
+    let version = first.version
+    let stillConflicting = 0
+
+    // 仓库里已有同名文件且内容不同：第一次不覆盖，问清楚再来
+    if (first.needsConfirm?.length) {
+      const preview = first.needsConfirm.slice(0, 5).join('\n')
+      const more = first.needsConfirm.length > 5 ? `\n……共 ${first.needsConfirm.length} 个` : ''
+      const yes = await confirmBox(
+        `权威库里已有同名文件且内容不同，覆盖后就以实例上的这份为准了：\n\n${preview}${more}\n\n确定覆盖吗？`,
+        '覆盖权威库里的同名文件',
+        '覆盖'
+      )
+      if (yes) {
+        const second = await api.adopt(first.needsConfirm, true)
+        adopted.push(...second.adopted)
+        unchanged.push(...second.unchanged)
+        failed.push(...second.failed)
+        stillConflicting = second.needsConfirm?.length ?? 0
+        version = second.version ?? version
+      } else {
+        stillConflicting = first.needsConfirm.length
+      }
+    }
+
+    const parts: string[] = []
+    if (adopted.length) parts.push(`收进库 ${adopted.length} 个`)
+    if (unchanged.length) parts.push(`${unchanged.length} 个内容相同、没动`)
+    if (stillConflicting) parts.push(`${stillConflicting} 个内容冲突、保持库里原样`)
+    if (failed.length) parts.push(`${failed.length} 个失败`)
+
+    if (!adopted.length && failed.length) {
+      warn(`收进库没有完成：${failed.slice(0, 3).map((f) => f.error).join('、')}`)
+      return
+    }
+    ok(`完成：${parts.join('、') || '没有变化'}（版本 ${version ?? '—'}）。别的客户端下次同步会拿到这些文件。`)
+    await reloadSyncPreview()
+    await refreshOverview()
+  } catch (e) {
+    fail(toMessage(e))
+  } finally {
+    adopt.busy = false
+  }
+}
+
+async function adoptAll(d: DirDiff): Promise<void> {
+  const paths = d.skippedRemoves.map((rel) => `${d.path}/${rel}`)
+  if (!paths.length) return
+  const yes = await confirmBox(
+    `这 ${paths.length} 个文件会进入权威库，之后会下发给所有客户端。确定？`,
+    '收进权威库',
+    '确定收进库'
+  )
+  if (!yes) return
+  await doAdopt(paths)
+}
+
+async function adoptOne(full: string): Promise<void> {
+  const yes = await confirmBox(
+    `${full} 会进入权威库，之后会下发给所有客户端。确定？`,
+    '收进权威库',
+    '确定收进库'
+  )
+  if (!yes) return
+  await doAdopt([full])
+}
+
+async function doRestart(): Promise<void> {  try {
     const res = await api.instanceRestart()
     ok(res.message || '已发出重启指令')
   } catch (e) {

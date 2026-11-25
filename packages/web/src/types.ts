@@ -266,6 +266,27 @@ export interface SyncPreview {
   instanceRoot: string
   dirs: DirDiff[]
   totals: { adds: number; updates: number; removes: number; unchanged: number }
+  /** 拍平后的路径清单（服务端直接返回，前端省略重新拼） */
+  adds: string[]
+  updates: string[]
+  removes: string[]
+  skippedAdds: string[]
+  /** 服务端实例自有的 N 项：不同步、不删除。可以逐条「收进库」 */
+  skippedRemoves: string[]
+}
+
+/** 「收进库」的结果（WO-02） */
+export interface AdoptResult {
+  ok: boolean
+  /** 真正写进仓库的路径 */
+  adopted: string[]
+  /** 仓库里已有同名文件且内容不同，需要 confirm:true 才覆盖 */
+  needsConfirm: string[]
+  /** 仓库里已有同名文件且内容一致，什么都没做 */
+  unchanged: string[]
+  failed: Array<{ path: string; error: string }>
+  /** 当时的仓库版本号 */
+  version?: number
 }
 
 export interface SyncApplyResult {

@@ -466,6 +466,7 @@ Content-Type: application/json
 | POST | `/api/manifest/refresh` | 强制重建清单 |
 | GET | `/api/sync/preview` | 与实例的差异清单 |
 | POST | `/api/sync/apply` | 执行同步 |
+| POST | `/api/instance/adopt` | 把服务端自有文件收进权威库 |
 | GET | `/api/instance/status` | 实例状态 |
 | POST | `/api/instance/restart` | 重启实例 |
 
@@ -523,6 +524,45 @@ Content-Type: application/json
 有失败时返回 `{"ok":false,…,"failed":[{"path":"mods/x.jar","error":"…"}],"rolledBack":true}`：只要有一条失败就立即停止，已改动的按备份回滚。`failed` 非空返回 500，为空返回 400。
 
 覆盖与删除前，旧内容备份到 `data_dir/mcs-backup/`。
+
+### POST /api/instance/adopt
+
+把实例上「服务端自有、不同步也不删除」的文件收进权威库，之后它们会像其它文件一样下发给客户端。
+
+```json
+{"paths": ["config/gtit/trade/pages.json"], "confirm": false}
+```
+
+`paths` 必须是用仓库根写法的相对路径（带目录前缀，如 `config/gtit/trade/pages.json`）。`confirm` 省略即 false。
+
+只接受当前预览里出现在 `skippedRemoves` 的路径——也就是 `skippedRemoves` 里列出来的那些。不在清单里的路径会被拒，因为「收进库」只允许作用于同步流程明确不会碰的文件。
+
+```json
+{"ok": true,
+ "adopted": ["config/gtit/trade/pages.json"],
+ "needsConfirm": [],
+ "unchanged": [],
+ "failed": [],
+ "version": 43}
+```
+
+- `adopted`：仓库里新建或（`confirm:true` 时）覆盖成功的。
+- `needsConfirm`：仓库里已有同名文件且内容不同，`confirm` 为 false 时不覆盖，列在这里等确认。
+- `unchanged`：两边内容相同，什么都没做。
+- `failed`：`[{"path": "…", "error": "…"}]`，逐条原因（`path not adoptable` / `路径越界` / `实例上找不到这个文件`）。
+- `version`：本次若真有文件收进库，版本号 +1（`bumpVersion("adopt")`）；全是 `unchanged` 时不变。
+
+错误响应：
+
+| 状态 | 条件 | body |
+| --- | --- | --- |
+| 400 | `paths` 不是数组或为空 | `{"error": "paths 必须是非空数组"}` |
+| 400 | `paths` 里有非字符串 | `{"error": "paths 里必须都是字符串"}` |
+| 400 | 超过 200 条 | `{"error": "一次最多收 200 个文件"}` |
+| 400 | 一条都没成（全 `failed`） | `{"ok": false, …, "failed": [...]}` |
+| 401 | 未登录 | 见「认证」 |
+
+限制：单次最多 200 条；只按文件收，不提供按目录批量；收进库后要删除仍走回收站。
 
 ### GET /api/instance/status
 
