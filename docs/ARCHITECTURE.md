@@ -156,6 +156,43 @@ x-agent-pack: GTNH 2.9.0
 
 旧版的 `x-agent-version` 与 `?machine=` 查询参数仍然识别。
 
+### 客户端启动时序
+
+agent 以 `-javaagent:` 挂在游戏 JVM 上，`premain` 在游戏主类加载前执行。0.5.0 起时序如下：
+
+| 阶段 | 线程 | 处理内容 | 失败时 |
+| --- | --- | --- | --- |
+| 1. 读配置 | 当前线程 | 找 `gtnh-sync-agent.json`、建日志、接管 stdin 回放 | 配置缺失/非法：写一行 WARN，返回，不拦启动 |
+| 2. 取清单 | 当前线程 | 解析 profile（stdin `--username` → 启动器 accounts.json → `defaultProfile`），GET `/manifest` | 取不到：WARN 一行直接返回，不重试、不阻塞 |
+| 3. mods 阻塞阶段 | 当前线程 | 只处理 `path == "mods"` 的 authoritative + mirror 规则：先全部 DELETE，再 DOWNLOAD/UPDATE；顺带重试上次遗留的 `pendingDeletes` | 见下「fail-closed」 |
+| 4. 汇总 | 当前线程 | 打一行 `mods sync (blocking) done: …`，写状态文件 | — |
+| 5. 其余目录 | 守护线程 | 现有 `sync()` 逻辑：config、resourcepacks、scripts、journeymap、schematics、options.txt、union 档 | 只写日志，不拦启动 |
+| 6. 退出上交 | shutdown hook | union 档按键/地图/存档打包 `POST /submit` | 只写日志 |
+
+阻塞阶段单独限时：`modsBlockingSeconds`（默认 300，`0` = 不阻塞）。到点打 WARN
+`mods sync (blocking) timeout after Ns: … handing over to background`，把没做完的动作交给阶段 5。
+
+排序的理由：同一轮里删除必须早于下载。旧版 jar 没删掉就下新版，会出现新旧两份同名 mod
+同时存在，游戏加载时直接崩。
+
+#### fail-closed（`modsBlockingFailClosed`，默认 `true`）
+
+mods 阶段删除单个文件失败时，重试 3 次、间隔 200 ms。仍然失败说明文件被游戏/启动器占用：
+
+| 开关 | 行为 |
+| --- | --- |
+| `true`（默认） | 打 `ERROR mods sync blocked: <path>; exiting with code 3` 与一句中文提示，退出码 `3`，**游戏不启动**；该路径进 `pendingDeletes`，且 **本轮 mods 的下载整段跳过**——一场跑不到底的启动没必要再往 `mods` 里放新 jar，放进去只会和删不掉的旧 jar 并排，正好凑回两份 jar |
+| `false` | 打 WARN，路径排队进 `pendingDeletes`，本次照常启动（0.4.x 行为）；被阻塞的那几个 rel path 仍由 `SyncRunner` 单独跳过下载 |
+
+`pendingDeletes` 存在 `stateFile`（默认实例目录下 `state.json`）里，下次启动的阻塞阶段最先重试，
+删成功就从列表里摘掉。
+
+退出码 `3` 在两种用法下含义不同：javaagent 的 mods 阻塞阶段 = 拦下启动；命令行 `sync` 不进阻塞阶段，
+仍然表示服务端不可达。`0` 成功、`1` 有失败项、`2` 配置或参数错误两者一致。
+
+阻塞范围只有 `mods`。其它目录出任何问题都不阻止游戏启动——这是刻意的：只有 mods 不一致会必然崩档，
+其余最多是配置/资源包没对齐。
+
 ## 四、管理台
 
 认证用 cookie `mcsync_admin`，值为口令的 HMAC。除 `/api/login` 与 `/api/session` 外，所有 `/api/*` 都要带。

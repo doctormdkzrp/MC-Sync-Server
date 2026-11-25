@@ -22,5 +22,8 @@
   },
   "defaultProfile": "default",
   "prismAccountsFile": "",
-  "usernameWaitSeconds": 15
+  "usernameWaitSeconds": 15,
+  "modsBlocking": true,
+  "modsBlockingSeconds": 300,
+  "modsBlockingFailClosed": true
 }

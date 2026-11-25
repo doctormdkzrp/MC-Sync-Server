@@ -95,6 +95,24 @@ public class AgentConfigTest {
         assertEquals("default", config.defaultProfile);
         assertEquals("", config.prismAccountsFile);
         assertEquals(15, config.usernameWaitSeconds);
+        // mods 阻塞阶段的三件套：不写就按「阻塞 + 300 秒 + fail-closed」走。
+        assertTrue(config.modsBlocking);
+        assertEquals(300, config.modsBlockingSeconds);
+        assertTrue(config.modsBlockingFailClosed);
+    }
+
+    @Test
+    @DisplayName("mods blocking fields are parsed and can be turned off")
+    void parsesModsBlockingFields(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("config.json");
+        Files.write(file,
+            "{\"modsBlocking\":false,\"modsBlockingSeconds\":45,\"modsBlockingFailClosed\":false}"
+                .getBytes(StandardCharsets.UTF_8));
+        AgentConfig config = AgentConfig.load(file);
+        assertNotNull(config);
+        assertFalse(config.modsBlocking);
+        assertEquals(45, config.modsBlockingSeconds);
+        assertFalse(config.modsBlockingFailClosed);
     }
 
     @Test

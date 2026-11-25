@@ -35,12 +35,23 @@ javac 默认按 GBK 读文件，中文注释会报「不可映射字符」）。
 把这一行加进去。写完 `instance.cfg` 里会出现 `OverrideJavaArgs=true` 与一条
 `JvmArgs=-javaagent:` 开头的值。启动器会把这行原样交给游戏 JVM，agent 随游戏一起加载、随游戏一起退出。
 
-这条路径**绝不抛异常、绝不阻止游戏启动**（fail-open）：同步出任何问题只写日志，
-游戏照常进。
+这条路径**绝不抛异常**：同步出任何问题只写日志，不会让 agent 自己崩掉把游戏带下去。
+
+唯一的例外是 mods 目录的删除失败（0.5.0 起）：旧版本 jar 删不掉说明它正被游戏或启动器
+占用，这时候带着两份 mod 进游戏会直接崩，所以默认**拦下启动**（fail-closed）。规则是：
+
+- 只有 `mods` 这一个目录会阻塞启动，`config` / `resourcepacks` / 存档等全部照旧放后台；
+- 删除失败重试 3 次（间隔 200 ms）仍不行 → 记 `pendingDeletes`，**整段 mods 下载都不做**
+  （下下来的新版会和删不掉的旧 jar 并排放着，又变回两份 jar），打一行
+  `ERROR mods sync blocked: ...; exiting with code 3` 和一句中文提示，退出码 `3`；
+- 不想被拦就把 `modsBlockingFailClosed` 设成 `false`，退回老行为（WARN + 排队，下次启动再删，
+  本次仍会正常下载，被阻塞的那个 rel path 会被单独跳过）；
+- 服务端取不到清单、超时、其它目录出问题这些情况**都不拦**，只写日志。
 
 它是唯一同时具备「进游戏前对齐」与「退出时上交」的接法：
 
-- 进游戏前在守护线程里跑一次同步，`maxSeconds` 到点就收尾，不拖慢启动；
+- 进游戏前先在当前线程把 mods 对齐（默认最多 `modsBlockingSeconds` = 300 秒），
+  剩下的目录交给守护线程跑，`maxSeconds` 到点就收尾，不拖慢启动；
 - JVM 退出时注册的 shutdown hook 把并集档（按键 / 地图 / 存档）上交，这是
   `Submitter` 唯一的调用点；
 - 生命周期跟着游戏进程走，启动器怎么起进程都不影响。
@@ -50,7 +61,7 @@ javac 默认按 GBK 读文件，中文注释会报「不可映射字符」）。
 - jar 可以多机共用（跟着发布包走）；
 - **配置 json 每台机器各自一份**（`instancePath` 不同）；
 - **`stateFile` 默认 `state.json`，按实例目录解析**——一台机器上两个实例不会互相污染状态。
-  要放别处就填绝对路径。
+  要放别处就填绝对路径。删不掉的 mod 文件路径也存在这里（`pendingDeletes`），下次启动最先重试。
 - 多账号不用换 jar：agent 按 stdin `--username` → 启动器 accounts.json 的当前档 → `defaultProfile` 三路认账号。
 
 ## 用法二：命令行（接不上 JVM 参数时用）
@@ -77,8 +88,18 @@ java -jar gtnh-sync-agent.jar version
 `init` 另支持 `--force`、`--loader forge|fabric|neoforge|vanilla`（默认 `forge`），
 加载器只决定生成的默认忽略 / 保留清单，生成后仍可手改。
 
-退出码：`0` 成功 / `1` 有失败项 / `2` 配置或参数错误 / `3` 服务端不可达。
-prelaunch 脚本里务必写成「不管退出码都继续启动」，别让同步失败挡住游戏。
+退出码（两种用法都有这一套）：
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 成功 |
+| `1` | 有失败项 |
+| `2` | 配置或参数错误 |
+| `3` | javaagent 用法：mods 阻塞阶段因删除失败而拦下启动<br>命令行用法：服务端不可达 |
+
+命令行的 `sync` 不会走 mods 阻塞阶段，所以它退出码 `3` 仍然只表示服务端不可达。
+prelaunch 脚本（命令行用法）照旧写「不管退出码都继续启动」；javaagent 用法下退出码 `3`
+是启动器该拦住的信号，说明有 mod 文件被占用。
 
 这条接法的边界：
 
@@ -104,6 +125,14 @@ prelaunch 脚本里务必写成「不管退出码都继续启动」，别让同�
 目录规则（哪些目录归服务端、哪些是并集）来自服务端清单，本地不用重复配。
 
 `pack` 是整合包标识（默认 `GTNH`），会随请求头发给服务端，用于按包区分。
+
+mods 阻塞阶段相关（0.5.0 起，见上文的 fail-closed 说明）：
+
+| 字段 | 默认 | 含义 |
+| --- | --- | --- |
+| `modsBlocking` | `true` | 是否在进游戏前阻塞对齐 `mods`。`false` = 全部放后台，行为与 0.4.x 一致 |
+| `modsBlockingSeconds` | `300` | 阻塞阶段的时间上限，到点打 WARN 把没做完的交给后台。`0` = 不阻塞 |
+| `modsBlockingFailClosed` | `true` | 删除失败时是否拦下启动。`false` = WARN + 排队 `pendingDeletes`，本次照常启动 |
 
 ## 安全边界
 

@@ -45,6 +45,20 @@ public class AgentConfig {
     /** 整合包标识（默认 GTNH），随请求上报，服务端可据此区分包。 */
     public String packName = "GTNH";
 
+    /** 是否在 premain 里阻塞着先把 mods 目录对齐（false = 0.4.x 的纯后台行为）。 */
+    public boolean modsBlocking = true;
+    /** mods 阻塞阶段的时长上限（秒）；0 表示不阻塞，等价于 {@link #modsBlocking}=false。 */
+    public int modsBlockingSeconds = 300;
+    /**
+     * mods 阻塞阶段删除失败时是否拦下启动。
+     *
+     * <p>删不掉的 mod jar（被游戏、启动器或杀软占着）意味着本地版本与服务端不一致：
+     * 带着旧 jar 进游戏，轻则连不上服，重则因为 mod 版本不匹配直接崩在加载阶段。
+     * 所以默认 {@code true} = 宁可拦下启动并说清原因，也不要让玩家带着坏档进游戏。
+     * 设成 {@code false} 回到文档原行为：只 WARN、排队到下次启动、照常进游戏。</p>
+     */
+    public boolean modsBlockingFailClosed = true;
+
     /**
      * Load a config file. Returns null when the file is missing or unreadable.
      * Individual bad fields fall back to defaults rather than failing the load.
@@ -92,6 +106,10 @@ public class AgentConfig {
             config.usernameWaitSeconds = getInt(root, "usernameWaitSeconds", config.usernameWaitSeconds);
             config.packName = getString(root, "pack",
                 getString(root, "packName", config.packName));
+            config.modsBlocking = getBoolean(root, "modsBlocking", config.modsBlocking);
+            config.modsBlockingSeconds = getInt(root, "modsBlockingSeconds", config.modsBlockingSeconds);
+            config.modsBlockingFailClosed = getBoolean(root, "modsBlockingFailClosed",
+                config.modsBlockingFailClosed);
             return config;
         } catch (Throwable t) {
             return null;

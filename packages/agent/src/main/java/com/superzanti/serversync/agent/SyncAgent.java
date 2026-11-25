@@ -8,15 +8,19 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Java agent entry point.
  *
- * premain / agentmain must never throw and must never stop the game JVM:
- * every failure is caught, written to the log, and then we simply return
- * (fail open). The startup sync runs on a daemon worker; premain itself only
- * installs the stdin tee, starts that worker and registers the exit hook.
+ * premain / agentmain must never throw and must never leave the game JVM in a broken state:
+ * every failure is caught and written to the log (fail open for everything except the
+ * mods blocking phase, which may deliberately stop the launch — see
+ * {@link AgentConfig#modsBlockingFailClosed}). The startup flow is:
+ * create the log → install the stdin tee → align {@code mods} on the calling thread
+ * (bounded by {@code modsBlockingSeconds}) → hand the rest to a daemon worker.
  */
 public class SyncAgent {
     private static final String DEFAULT_CONFIG_NAME = "gtnh-sync-agent.json";
@@ -26,6 +30,10 @@ public class SyncAgent {
     private static volatile SyncSession session;
     private static volatile Thread workerThread;
     private static volatile boolean hookRegistered;
+    /** 阻塞阶段完成的 mods 规则 path，后台同步据此跳过。 */
+    private static volatile Set<String> completedBlockingRules = Collections.emptySet();
+    /** 阻塞阶段与后台共用的准备结果（只消费一次）。 */
+    private static volatile SyncPreparation preparedForWorker;
 
     public static void premain(String args, Instrumentation inst) {
         run(args);
@@ -59,6 +67,8 @@ public class SyncAgent {
 
             StdinReplayStream stdin = StdinReplayStream.install(log);
             started = true;
+            // 先在当前线程把 mods 对齐（0.5.0 的核心改动），必要时拦下启动；之后再转后台。
+            runModsBlockingPhase(config, jarDir, log, stdin, ExitHandler.system());
             startWorker(config, jarDir, log, stdin);
         } catch (Throwable t) {
             try {
@@ -145,39 +155,21 @@ public class SyncAgent {
     }
 
     private static SyncResult sync(AgentConfig config, Path jarDir, AgentLog log, StdinReplayStream stdin) {
-        if (config.serverUrl == null || config.serverUrl.isEmpty()) {
-            log.warn("serverUrl not configured, sync skipped");
-            System.out.println("[gtnh-sync-agent] sync skipped: no serverUrl");
-            return SyncResult.of(SyncResult.CONFIG_ERROR, "serverUrl not configured");
+        SyncPreparation prep = takePrepared();
+        if (prep == null || !prep.ok()) {
+            prep = prepare(config, jarDir, log, stdin);
         }
-        Path instance = resolveInstance(config);
-        if (instance == null || !Files.isDirectory(instance)) {
-            log.warn("instance path not found, sync skipped: " + config.instancePath);
-            System.out.println("[gtnh-sync-agent] sync skipped: instance not found");
-            return SyncResult.of(SyncResult.CONFIG_ERROR, "instance path not found: " + config.instancePath);
+        if (!prep.ok()) {
+            return prep.failure;
         }
-
-        String profile = resolveProfile(config, jarDir, instance, stdin, log);
-
-        SyncHttp http = new SyncHttp(config, log);
-        Manifest manifest = http.fetchManifest(profile);
-        if (manifest == null) {
-            log.warn("cannot reach server or manifest invalid, sync skipped");
-            System.out.println("[gtnh-sync-agent] sync skipped: cannot reach server");
-            return SyncResult.of(SyncResult.SERVER_UNREACHABLE, "cannot reach server or manifest invalid");
-        }
-
-        SyncSession current = new SyncSession(config, log, http, instance, profile);
-        current.manifestVersion = manifest.version;
-        collectRules(current, manifest);
-        session = current;
-
-        // 状态文件必须跟着实例走：同一台机器上多个整合包实例若共用一个 state.json，
-        // 会互相把 version 覆盖成对方的，导致每次启动都判成 full 全量校验。
-        StateStore stateStore = new StateStore(resolveStateFile(config, instance, jarDir), log);
-        StateStore.State state = stateStore.read();
-
-        boolean full = config.fullCheck || state.version != manifest.version;
+        Path instance = prep.instance;
+        String profile = prep.profile;
+        SyncHttp http = prep.http;
+        Manifest manifest = prep.manifest;
+        SyncSession current = prep.session;
+        StateStore stateStore = prep.stateStore;
+        StateStore.State state = prep.state;
+        boolean full = prep.full;
 
         long deadline = System.nanoTime() + (long) config.maxSeconds * 1_000_000_000L;
         SyncRunner runner = new SyncRunner(config, log, http, instance, deadline);
@@ -185,6 +177,11 @@ public class SyncAgent {
         int authoritativePlanned = 0;
         for (DirRule rule : manifest.dirs) {
             if (rule == null || !rule.isAuthoritativeMirror()) {
+                continue;
+            }
+            if (isModsRuleHandledByBlockingPhase(rule)) {
+                // 阻塞阶段已经把这批文件对齐完了（含空目录清理），后台别再扫一遍。
+                log.info("mods rule already aligned in blocking phase, skipped: " + rule.path);
                 continue;
             }
             String localName = localRoot(rule);
@@ -269,6 +266,119 @@ public class SyncAgent {
             + " deleted=" + runner.getDeleted());
         return SyncResult.done(runner.getDownloaded(), runner.getDeleted(), runner.getFailed(),
             manifest.version, profile);
+    }
+
+    /**
+     * 准备一轮同步所需的一切：实例目录、档案、清单、会话、状态文件。
+     *
+     * <p>mods 阻塞阶段与后台同步共用这一份结果：启动时只取一次清单，两边看的是同一份
+     * {@code state.json}，也不会出现「阻塞阶段按新版本对齐、后台按旧版本再删一遍」。</p>
+     */
+    static SyncPreparation prepare(AgentConfig config, Path jarDir, AgentLog log, StdinReplayStream stdin) {
+        SyncPreparation prep = new SyncPreparation();
+        if (config.serverUrl == null || config.serverUrl.isEmpty()) {
+            log.warn("serverUrl not configured, sync skipped");
+            System.out.println("[gtnh-sync-agent] sync skipped: no serverUrl");
+            prep.failure = SyncResult.of(SyncResult.CONFIG_ERROR, "serverUrl not configured");
+            return prep;
+        }
+        Path instance = resolveInstance(config);
+        if (instance == null || !Files.isDirectory(instance)) {
+            log.warn("instance path not found, sync skipped: " + config.instancePath);
+            System.out.println("[gtnh-sync-agent] sync skipped: instance not found");
+            prep.failure = SyncResult.of(SyncResult.CONFIG_ERROR, "instance path not found: " + config.instancePath);
+            return prep;
+        }
+        prep.instance = instance;
+
+        String profile = resolveProfile(config, jarDir, instance, stdin, log);
+        prep.profile = profile;
+
+        SyncHttp http = new SyncHttp(config, log);
+        prep.http = http;
+        Manifest manifest = http.fetchManifest(profile);
+        if (manifest == null) {
+            log.warn("cannot reach server or manifest invalid, sync skipped");
+            System.out.println("[gtnh-sync-agent] sync skipped: cannot reach server");
+            prep.failure = SyncResult.of(SyncResult.SERVER_UNREACHABLE, "cannot reach server or manifest invalid");
+            return prep;
+        }
+        prep.manifest = manifest;
+
+        SyncSession current = new SyncSession(config, log, http, instance, profile);
+        current.manifestVersion = manifest.version;
+        collectRules(current, manifest);
+        session = current;
+        prep.session = current;
+
+        // 状态文件必须跟着实例走：同一台机器上多个整合包实例若共用一个 state.json，
+        // 会互相把 version 覆盖成对方的，导致每次启动都判成 full 全量校验。
+        StateStore stateStore = new StateStore(resolveStateFile(config, instance, jarDir), log);
+        prep.stateStore = stateStore;
+        StateStore.State state = stateStore.read();
+        prep.state = state;
+        prep.full = config.fullCheck || state.version != manifest.version;
+        return prep;
+    }
+
+    /** 阻塞阶段算好的准备结果，交给后台那次 sync 直接用掉。 */
+    static void offerPrepared(SyncPreparation prep) {
+        preparedForWorker = prep;
+    }
+
+    private static SyncPreparation takePrepared() {
+        SyncPreparation prep = preparedForWorker;
+        preparedForWorker = null;
+        return prep;
+    }
+
+    /**
+     * 阻塞阶段是否已经把这条 mods 规则对齐完了。只有「跑过、没超时、没错过文件」才算完成。
+     */
+    private static boolean isModsRuleHandledByBlockingPhase(DirRule rule) {
+        if (rule == null || !"mods".equals(rule.path) || !rule.isAuthoritativeMirror()) {
+            return false;
+        }
+        Set<String> done = completedBlockingRules;
+        return done != null && done.contains(rule.path);
+    }
+
+    /**
+     * 阻塞阶段（premain 里、游戏主类加载之前）先对齐 mods 目录，再按开关决定是否拦下启动。
+     *
+     * <p>这是 0.5.0 的核心行为变更：以前 premain 只起一个后台线程就返回，mods 往往是
+     * 游戏已经加载完之后才对上，玩家进服就是「mod 版本不匹配」。</p>
+     */
+    static ModsBlockingPhase.Result runModsBlockingPhase(AgentConfig config, Path jarDir, AgentLog log,
+                                                         StdinReplayStream stdin, ExitHandler exitHandler) {
+        ModsBlockingPhase.Result result = new ModsBlockingPhase.Result();
+        try {
+            if (config == null || !config.modsBlocking || config.modsBlockingSeconds <= 0 || config.dryRun) {
+                return result;
+            }
+            if (config.serverUrl == null || config.serverUrl.isEmpty()) {
+                return result;
+            }
+            SyncPreparation prep = prepare(config, jarDir, log, stdin);
+            if (!prep.ok()) {
+                // 取不到清单：按文档只 WARN 一行就直接放行，不重试、不阻塞。
+                log.warn("mods blocking phase skipped: " + prep.failure.message);
+                return result;
+            }
+            result = ModsBlockingPhase.run(config, log, prep);
+            completedBlockingRules = result.completedRules;
+            // 同一份准备结果交给后台，避免再拉一次清单、再读一次 state。
+            offerPrepared(prep);
+            int exitCode = ModsBlockingPhase.decideExit(config, log, result);
+            if (exitCode != SyncResult.OK) {
+                ExitHandler handler = exitHandler == null ? ExitHandler.system() : exitHandler;
+                handler.exit(exitCode);
+            }
+            return result;
+        } catch (Throwable t) {
+            log.error("mods blocking phase failed: " + t);
+            return result;
+        }
     }
 
     /**
@@ -461,7 +571,7 @@ public class SyncAgent {
         log.log("DEBUG", "baseline recorded from server manifest: " + count + " file(s)");
     }
 
-    private static String localRoot(DirRule rule) {
+    static String localRoot(DirRule rule) {
         if (rule == null) {
             return "";
         }
@@ -491,7 +601,7 @@ public class SyncAgent {
      * <p>这是 junction 误删事故的第一道闸：只要扫描不列出来，这些文件就永远不会被计划成
      * 「服务端没有的多余文件」，也就永远不会被删。</p>
      */
-    private static List<SyncPlanner.LocalFile> listLocalFiles(Path instance, Path dirRoot, boolean withHash, AgentLog log) {
+    static List<SyncPlanner.LocalFile> listLocalFiles(Path instance, Path dirRoot, boolean withHash, AgentLog log) {
         List<SyncPlanner.LocalFile> out = new ArrayList<>();
         if (dirRoot == null) {
             return out;

@@ -1,14 +1,18 @@
 package com.superzanti.serversync.agent;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
@@ -22,6 +26,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  * One transport retry per download plus one extra attempt when the hash does not
  * match, a hard time budget, and dry-run support.
  *
+ * <p>删除带重试：玩家最常见的情况是「上一个 JVM 还没退干净」「启动器占着 jar」，
+ * 隔 200ms 再试一次基本就成了；连试 3 次还不行才认定被占用，记进
+ * {@link #getBlocked()}，并把同一 rel path 的下载一并跳过——旧 jar 删不掉又覆盖
+ * 上去，等于把一个来路不明的文件放进 mods，比不同步更糟。</p>
+ *
  * <p>安全边界：删除一律走 {@link SafePaths#resolveForDelete}，并且拒绝删除「会转向别处」的
  * 链接目标；清理空目录时跳过链接目录。写入（下载落盘）不受此限——用户把某个目录换成
  * 指向别的盘的 junction 是合法用法，往里面写正是他要的结果。</p>
@@ -34,6 +43,16 @@ public class SyncRunner {
     /** 校验失败时的总轮数：先正常下，hash 不对就再下一次性。 */
     private static final int HASH_ROUNDS = 2;
 
+    /** 删一个文件的默认总尝试次数（含首次）。 */
+    static final int DEFAULT_DELETE_ATTEMPTS = 3;
+    /** 两次删除尝试之间的默认间隔。 */
+    static final long DEFAULT_DELETE_RETRY_SLEEP_MILLIS = 200L;
+
+    /** 真正执行删除的动作，抽成接口是为了让「删除必然失败」这种场景能在单测里稳定复现。 */
+    interface FileDeleter {
+        boolean delete(Path path) throws IOException;
+    }
+
     private final AgentConfig config;
     private final AgentLog log;
     private final SyncHttp http;
@@ -45,6 +64,17 @@ public class SyncRunner {
     private int deleted = 0;
     private final AtomicInteger failed = new AtomicInteger(0);
 
+    /** 删除重试后仍失败的文件（rel path），供阻塞阶段决定是否拦下启动。 */
+    private final List<String> blocked = Collections.synchronizedList(new ArrayList<>());
+    /** 同一批计划的后续动作要能快速问一句「这个路径是不是已经删不掉了」。 */
+    private final Set<String> blockedPaths = ConcurrentHashMap.newKeySet();
+    /** 这一轮确认已经不存在的文件，用来把 pendingDeletes 里过期的条目摘掉。 */
+    private final Set<String> deletedPaths = ConcurrentHashMap.newKeySet();
+
+    private FileDeleter fileDeleter = Files::deleteIfExists;
+    private int deleteAttempts = DEFAULT_DELETE_ATTEMPTS;
+    private long deleteRetrySleepMillis = DEFAULT_DELETE_RETRY_SLEEP_MILLIS;
+
     public SyncRunner(AgentConfig config, AgentLog log, SyncHttp http, Path instanceRoot, long deadlineNanos) {
         this.config = config;
         this.log = log;
@@ -52,6 +82,48 @@ public class SyncRunner {
         this.instanceRoot = instanceRoot;
         this.tmpRoot = instanceRoot.resolve(".gtnh-sync-tmp");
         this.deadlineNanos = deadlineNanos;
+    }
+
+    /** 测试接缝：换成必然失败的删除实现，并把重试间隔压到 0。 */
+    void setFileDeleter(FileDeleter deleter) {
+        if (deleter != null) {
+            this.fileDeleter = deleter;
+        }
+    }
+
+    /** 测试接缝：调小重试间隔，避免用例里真的 sleep。 */
+    void setDeleteRetrySleepMillis(long millis) {
+        this.deleteRetrySleepMillis = Math.max(0L, millis);
+    }
+
+    /** 删除重试后仍失败的文件（rel path，按发现顺序）。 */
+    public List<String> getBlocked() {
+        synchronized (blocked) {
+            return new ArrayList<>(blocked);
+        }
+    }
+
+    /**
+     * 把「这一轮之后还需要删的文件」算成下一次的 pendingDeletes：
+     * 老清单里已经删掉的摘掉，没轮到的（超时）和老清单里仍删不掉的都留着，新失败的追加进来。
+     */
+    List<String> mergePending(List<String> previous) {
+        Set<String> merged = new java.util.LinkedHashSet<>();
+        if (previous != null) {
+            for (String path : previous) {
+                if (path != null && !path.isEmpty() && !deletedPaths.contains(path)) {
+                    merged.add(path);
+                }
+            }
+        }
+        synchronized (blocked) {
+            merged.addAll(blocked);
+        }
+        return new ArrayList<>(merged);
+    }
+
+    public boolean isBlocked(String relPath) {
+        return relPath != null && blockedPaths.contains(relPath);
     }
 
     public boolean isBudgetExceeded() {
@@ -83,6 +155,12 @@ public class SyncRunner {
                     break;
                 }
                 if (entry.action == EAction.DOWNLOAD) {
+                    if (isBlocked(entry.path)) {
+                        // 旧文件删不掉就别往上覆盖：保留旧 jar 最多是版本不一致，
+                        // 覆盖到一个被占用的路径则会留下半截文件。
+                        log.warn("skipping download of blocked path: " + entry.path);
+                        continue;
+                    }
                     pool.execute(() -> doDownload(entry));
                 } else if (entry.action == EAction.DELETE) {
                     doDelete(entry);
@@ -135,6 +213,11 @@ public class SyncRunner {
     }
 
     private void doDownload(ActionEntry entry) {
+        // 下载任务是异步提交的，等它真正跑起来时同一批删除可能已经把它标成 blocked 了。
+        if (isBlocked(entry.path)) {
+            log.warn("skipping download of blocked path: " + entry.path);
+            return;
+        }
         // 写入允许穿过用户自己的目录链接，只做结构校验。
         Path target = SafePaths.resolveWithin(instanceRoot, entry.path);
         if (target == null) {
@@ -242,23 +325,98 @@ public class SyncRunner {
             log.info("[dryRun] would delete " + entry.path);
             return;
         }
+        if (!deleteTarget(entry.path, target)) {
+            return;
+        }
+        // deleteTarget 已经记了日志/计数。
+    }
+
+    /**
+     * 重试删一个「上一轮没删掉」的文件：下一次启动的阻塞阶段会先调这个，
+     * 那时游戏还没起来，句柄通常已经释放。成功则由调用方从 pendingDeletes 里移除。
+     *
+     * @return true 表示文件已不在（删掉了或本来就没有）
+     */
+    public boolean deletePending(String relPath) {
+        if (relPath == null || relPath.isEmpty()) {
+            return true;
+        }
+        Path target = SafePaths.resolveForDelete(instanceRoot, relPath);
+        if (target == null) {
+            log.warn("refusing unsafe delete: " + relPath);
+            return false;
+        }
+        if (config.dryRun) {
+            log.info("[dryRun] would delete " + relPath);
+            return true;
+        }
+        return deleteTarget(relPath, target);
+    }
+
+    /** 安全检查（目录/链接）放这里，重试逻辑在 {@link #deleteWithRetry}。 */
+    private boolean deleteTarget(String relPath, Path target) {
         try {
             if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
                 // Never delete directories here; only files.
-                log.warn("skipping directory delete: " + entry.path);
-                return;
+                log.warn("skipping directory delete: " + relPath);
+                return false;
             }
             if (SafePaths.isRedirectingPath(target)) {
                 // 目标本身是链接（文件符号链接，或指向别处的 junction）：删它就是删别人家的东西。
-                log.warn("跳过链接目标（不删除）：" + entry.path);
-                return;
-            }
-            if (Files.deleteIfExists(target)) {
-                deleted++;
-                log.info("deleted " + entry.path);
+                log.warn("跳过链接目标（不删除）：" + relPath);
+                return false;
             }
         } catch (Throwable t) {
-            log.warn("delete failed for " + entry.path + ": " + t);
+            log.warn("delete precheck failed for " + relPath + ": " + t);
+            return false;
+        }
+        return deleteWithRetry(relPath, target);
+    }
+
+    /**
+     * 删文件，失败就隔一会儿再试，总共 {@link #DEFAULT_DELETE_ATTEMPTS} 次。
+     * 仍然失败 = 被别的进程占着，记进 blocked 并按工单要求落一条 error 日志。
+     */
+    private boolean deleteWithRetry(String relPath, Path target) {
+        int attempts = Math.max(1, deleteAttempts);
+        Throwable last = null;
+        for (int attempt = 1; attempt <= attempts; attempt++) {
+            try {
+                if (fileDeleter.delete(target)) {
+                    deleted++;
+                    deletedPaths.add(relPath);
+                    blockedPaths.remove(relPath);
+                    log.info("deleted " + relPath);
+                    return true;
+                }
+                // 文件本来就不在：目标已经达成，不算失败。
+                deletedPaths.add(relPath);
+                blockedPaths.remove(relPath);
+                log.info("already absent " + relPath);
+                return true;
+            } catch (Throwable t) {
+                last = t;
+                if (attempt < attempts) {
+                    log.warn("delete failed for " + relPath + " (try " + attempt + "/" + attempts + "): " + t);
+                    sleepQuietly(deleteRetrySleepMillis);
+                }
+            }
+        }
+        blocked.add(relPath);
+        blockedPaths.add(relPath);
+        log.error("cannot delete " + relPath + " after " + attempts + " tries: " + last
+            + "; queued as pendingDelete");
+        return false;
+    }
+
+    private static void sleepQuietly(long millis) {
+        if (millis <= 0L) {
+            return;
+        }
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 

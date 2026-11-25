@@ -94,9 +94,13 @@
 ### C. 客户端
 
 - [x] agent 升到 0.4.0，新增命令行：`sync`、`init`、`doctor`、`version`
-- [x] 退出码区分：0 成功、1 有失败项、2 配置或参数错、3 服务端不可达
+- [x] 退出码区分：0 成功、1 有失败项、2 配置或参数错、3 服务端不可达（0.5.0 起 javaagent 的 3 也用于 mods 阻塞拦启动）
 - [x] `init` 直接生成配置文件，`doctor` 逐项自检
 - [x] 上报 `x-agent-platform` 与 `x-agent-pack`，管理台能看到平台与整合包
+- [x] agent 升到 0.5.0：启动时序改造，`mods` 在进游戏前阻塞对齐（先删后下），其余目录仍放后台
+- [x] mods 删除失败重试 3 次 / 间隔 200 ms，仍失败时按 `modsBlockingFailClosed`（默认开）拦下启动，退出码 `3`
+- [x] `pendingDeletes` 落 `stateFile`，下次启动的阻塞阶段最先重试
+- [x] 新增配置字段 `modsBlocking`、`modsBlockingSeconds`、`modsBlockingFailClosed`
 
 ### D. 部署
 

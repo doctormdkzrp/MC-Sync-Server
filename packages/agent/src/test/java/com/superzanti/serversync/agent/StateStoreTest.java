@@ -47,4 +47,26 @@ public class StateStoreTest {
         StateStore store = new StateStore(file, new AgentLog(null));
         assertEquals(0, store.read().version);
     }
+
+    @Test
+    @DisplayName("pendingDeletes survive a round trip and drop blank entries")
+    void pendingDeletesRoundTrip(@TempDir Path dir) {
+        Path file = dir.resolve("state.json");
+        StateStore store = new StateStore(file, new AgentLog(null));
+
+        assertTrue(store.read().pendingDeletes.isEmpty());
+
+        StateStore.State state = new StateStore.State();
+        state.version = 3;
+        state.pendingDeletes.add("mods/locked-one.jar");
+        state.pendingDeletes.add("mods/locked-two.jar");
+        state.pendingDeletes.add("");
+        store.write(state);
+
+        StateStore.State readBack = store.read();
+        assertEquals(2, readBack.pendingDeletes.size(),
+            "空字符串不该落盘，否则每次启动都要白试一次");
+        assertEquals("mods/locked-one.jar", readBack.pendingDeletes.get(0));
+        assertEquals("mods/locked-two.jar", readBack.pendingDeletes.get(1));
+    }
 }
