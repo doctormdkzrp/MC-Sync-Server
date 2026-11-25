@@ -497,6 +497,114 @@ test("WO-01：apply() 在 config 存在多余文件时不删任何文件", async
   assert.equal(fs.readFileSync(path.join(ctx.tmp, "mcs-config", "shared.cfg"), "utf-8"), "new"); // 覆盖仍然生效
 });
 
+// ---- WO-03：版本号自动前进 ----
+
+/** 用同一份 cfg 重新构造一个 SyncCore，模拟「服务重启」。 */
+function reboot(ctx: Ctx): SyncCore {
+  return new SyncCore(ctx.cfg);
+}
+
+/**
+ * 把指纹基线对齐到磁盘现状。
+ * 测试里 ctx.write() 直接写盘（绕过了 core），在真实场景里那正是「外部改动」，
+ * 所以造完夹具要显式 bumpVersion 一次，让基线追上——后面才测得到「相对它的变化」。
+ */
+function alignBaseline(ctx: Ctx): void {
+  ctx.core.bumpVersion("seed");
+}
+
+test("WO-03：改了库内容后重启，版本号 +1 且给出漂移提示", async () => {
+  const ctx = await makeCtx();
+  ctx.write("mods/AAA-1.0.jar", "aaa");
+  alignBaseline(ctx);
+  // 直接在磁盘上造一次「绕过服务端的改库」（等价于 git checkout、直接拷文件、手工编辑）
+  fs.writeFileSync(path.join(ctx.repo, "mods", "BBB-1.0.jar"), "bbb");
+
+  const core2 = reboot(ctx);
+  assert.equal(core2.version, ctx.core.version + 1, "外部改动必须让版本号自动 +1");
+  assert.ok(core2.driftWarning, "要给出漂移提示");
+  assert.ok(core2.driftWarning!.note.includes("自动 +1"));
+  assert.ok(core2.driftWarning!.detectedAt);
+
+  // 版本号要真的落到 state.json（不是只在内存里）
+  const state = JSON.parse(fs.readFileSync(ctx.cfg.state_file!, "utf-8"));
+  assert.equal(state.version, core2.version);
+  assert.equal(state.fingerprint, core2.fingerprintHash);
+
+  // 再重启一次：基线已经对齐，不该再 +1
+  const core3 = reboot(ctx);
+  assert.equal(core3.version, core2.version, "基线对齐后不该再发号");
+  assert.equal(core3.driftWarning, null);
+});
+
+test("WO-03：没改任何文件重启，版本号不变、没有漂移提示", async () => {
+  const ctx = await makeCtx();
+  ctx.write("mods/AAA-1.0.jar", "aaa");
+  alignBaseline(ctx);
+  const core2 = reboot(ctx);
+  assert.equal(core2.version, ctx.core.version);
+  assert.equal(core2.driftWarning, null);
+  assert.equal(core2.fingerprintHash, ctx.core.fingerprintHash, "内容没变，指纹必须一样");
+});
+
+test("WO-03：state.json 没有 fingerprint 时只写基线、不发号", async () => {
+  const ctx = await makeCtx();
+  ctx.write("mods/AAA-1.0.jar", "aaa");
+  // 模拟老版本留下的 state.json：只有 version，没有 fingerprint
+  fs.writeFileSync(ctx.cfg.state_file!, JSON.stringify({ version: 7, generated: "2026-01-01T00:00:00Z" }));
+
+  const core2 = reboot(ctx);
+  assert.equal(core2.version, 7, "没有基线时不能因为『指纹对不上』就乱发号");
+  assert.equal(core2.driftWarning, null, "没有基线不算漂移");
+
+  const state = JSON.parse(fs.readFileSync(ctx.cfg.state_file!, "utf-8"));
+  assert.equal(state.version, 7);
+  assert.ok(typeof state.fingerprint === "string" && state.fingerprint.length === 64, "要把基线补写进去");
+  assert.ok(state.fingerprintAt);
+});
+
+test("WO-03：bumpVersion 之后 state 里的指纹与当前文件树一致", async () => {
+  const ctx = await makeCtx();
+  ctx.write("mods/AAA-1.0.jar", "aaa");
+  const before = ctx.core.version;
+
+  // 改库（走正常路径写文件）再 bumpVersion —— 这是「有改库出口都必须调用」的契约
+  ctx.write("mods/CCC-1.0.jar", "ccc");
+  ctx.core.bumpVersion("test");
+
+  assert.equal(ctx.core.version, before + 1);
+  const state = JSON.parse(fs.readFileSync(ctx.cfg.state_file!, "utf-8"));
+  assert.equal(state.version, ctx.core.version);
+  assert.equal(state.fingerprint, ctx.core.fingerprintHash);
+
+  // 指纹与磁盘现状对得上：再重启不该被判成漂移
+  const core2 = reboot(ctx);
+  assert.equal(core2.version, ctx.core.version);
+  assert.equal(core2.driftWarning, null);
+});
+
+test("WO-03：改 mods 内容（size 变）也算漂移，指纹不是只看路径", async () => {
+  const ctx = await makeCtx();
+  ctx.write("mods/AAA-1.0.jar", "aaa");
+  const samePath = path.join(ctx.repo, "mods", "AAA-1.0.jar");
+  fs.writeFileSync(samePath, "aaabbb"); // 同一路径、内容变长
+  const core2 = reboot(ctx);
+  assert.equal(core2.version, ctx.core.version + 1, "同路径内容变化必须被识别");
+});
+
+test("WO-03：GET /api/system 返回 version / fingerprint / driftWarning", async () => {
+  const ctx = await makeCtx();
+  ctx.write("mods/AAA-1.0.jar", "aaa");
+  const r = await json(ctx, { method: "GET", url: "/api/system" });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.version, 1);
+  assert.equal(typeof r.body.fingerprint, "string");
+  assert.equal(r.body.fingerprint.length, 64);
+  assert.equal(typeof r.body.fingerprintAt, "string");
+  assert.ok(r.body.fingerprintAt.length > 0);
+  assert.equal(r.body.driftWarning, null, "没有漂移时必须是 null，不能是 undefined 或 {}");
+});
+
 test("agent 包上传/查看/下载 + 客户端版本上报", async () => {
   const ctx = await makeCtx();
   const mp = multipart({ version: "0.3.0" }, { name: "agent.jar", data: Buffer.from("JARDATA") });

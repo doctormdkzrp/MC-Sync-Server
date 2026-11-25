@@ -194,6 +194,9 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       instanceConfigured: instance.configured,
       panelConfigured: instance.panelConfigured,
       version: core.version,
+      fingerprint: core.fingerprintHash,
+      fingerprintAt: core.fingerprintAt,
+      driftWarning: core.driftWarning,
     }));
 
     scope.get("/api/pack", async () => ({ pack: core.packInfo(), presets: PACK_PRESETS }));
@@ -324,6 +327,7 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       if (body.rules === null) {
         store.setDirRules(null);
         const applied = applyRules(null);
+        core.bumpVersion("dirs-rules-reset");
         return { ok: true, rules: applied, warnings: [], overridden: false };
       }
       const checked = checkRules(body.rules);
@@ -332,12 +336,14 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       }
       store.setDirRules(checked.rules);
       const applied = applyRules(checked.rules);
+      core.bumpVersion("dirs-rules");
       return { ok: true, rules: applied, warnings: checked.warnings, overridden: true };
     });
 
     scope.post("/api/dirs/rules/reset", async () => {
       store.setDirRules(null);
       const applied = applyRules(null);
+      core.bumpVersion("dirs-rules-reset");
       return { ok: true, rules: applied, overridden: false };
     });
 
@@ -350,6 +356,7 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       if (body.apply !== false) {
         store.setDirRules(preset.dirs);
         applyRules(preset.dirs);
+        core.bumpVersion("dirs-preset");
       }
       return { ok: true, preset: { id: preset.id, name: preset.name }, rules: effectiveRules(), pack: preset.pack };
     });
@@ -471,7 +478,7 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       const item = store.deleteRepoFile(`mods/${file}`, "mod", "管理台删除", "admin");
       if (!item) return reply.code(404).send({ error: "没有这个 mod" });
       store.deleteModMeta(file);
-      core.invalidateManifest();
+      core.bumpVersion("delete-mod");
       return { ok: true, recycleId: item.id };
     });
 
@@ -502,7 +509,7 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
         type,
         uploadedAt: new Date().toISOString(),
       });
-      core.invalidateManifest();
+      core.bumpVersion("upload-mod");
       return {
         item: buildModItem(safeName, store.historyCountMap()),
         detected: { name: detected.name ?? null, desc: detected.desc ?? null, source: detected.source ?? null },
@@ -594,7 +601,7 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       if (reason !== null) return reply.code(400).send({ error: "路径不合法" });
       if (!inManagedDir(rel)) return reply.code(400).send({ error: "不在同步目录里" });
       store.writeRepoFile(rel, fileBuf, "上传覆盖前留档", "admin");
-      core.invalidateManifest();
+      core.bumpVersion("upload-file");
       return { ok: true, path: rel };
     });
 
@@ -605,7 +612,7 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       if (!inManagedDir(rel)) return reply.code(400).send({ error: "不在同步目录里" });
       const item = store.deleteRepoFile(rel, "file", "管理台删除", "admin");
       if (!item) return reply.code(404).send({ error: "没有这个文件" });
-      core.invalidateManifest();
+      core.bumpVersion("delete-file");
       return { ok: true, recycleId: item.id };
     });
 
@@ -744,6 +751,8 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       core.setDirs(
         buildEffectiveDirs({ base: baseRules(), overrides: store.strategies(), repoRoot: core.repoRoot })
       );
+      // 策略切换会改写仓库布局（shared ↔ profiles/），客户端必须看到新版本
+      if (mode !== "shared" || removed) core.bumpVersion("strategy");
       return { ok: true, overrides: store.strategies(), dirs: effectiveRules(), seeded, removed };
     });
 
@@ -799,7 +808,7 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       }
       if (buf.length > TEXT_EDIT_MAX) return reply.code(413).send({ error: "内容太大（上限 2 MB）" });
       const { history } = store.writeRepoFile(rel, buf, body.note ?? "在线编辑前留档", "admin");
-      core.invalidateManifest();
+      core.bumpVersion("config-edit");
       return { ok: true, historyId: history?.id ?? null };
     });
 
@@ -815,7 +824,7 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       const id = (request.params as any).id;
       const r = store.recycleRestore(id);
       if (!r) return reply.code(404).send({ error: "找不到或已失效" });
-      core.invalidateManifest();
+      core.bumpVersion("recycle-restore");
       return { ok: true, path: r.path };
     });
 
@@ -868,7 +877,7 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
     scope.post("/api/history/:id/restore", async (request, reply) => {
       const r = store.historyRestore((request.params as any).id);
       if (!r) return reply.code(404).send({ error: "找不到" });
-      core.invalidateManifest();
+      core.bumpVersion("history-restore");
       return { ok: true, path: r.path };
     });
 

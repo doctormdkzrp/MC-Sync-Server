@@ -139,6 +139,14 @@ function atomicWriteJson(p: string, obj: unknown): void {
   atomicWriteFile(p, JSON.stringify(obj, null, 2));
 }
 
+/** 启动时发现「库被外部改动」的记录，/api/system 会把它给前端弹提示。 */
+export interface DriftWarning {
+  /** 发现漂移的时间（ISO 8601） */
+  detectedAt: string;
+  /** 给人看的一句话 */
+  note: string;
+}
+
 export class SyncCore {
   readonly cfg: ServerConfig;
   readonly repoRoot: string;
@@ -150,6 +158,12 @@ export class SyncCore {
   readonly token: string;
 
   version: number;
+  /** 当前仓库内容指纹（启动时算一次，之后每次 bumpVersion 重算） */
+  fingerprintHash = "";
+  /** 上面那个指纹是什么时候算的 */
+  fingerprintAt = "";
+  /** 非空 = 本次启动发现库被外部改过、版本号已自动 +1 */
+  driftWarning: DriftWarning | null = null;
   private manifests = new Map<string, Manifest>();
   private manifestPaths = new Map<string, Set<string>>();
   private allPaths = new Set<string>();
@@ -169,6 +183,7 @@ export class SyncCore {
     fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
     fs.mkdirSync(this.snapshotDir, { recursive: true });
     this.version = this.loadVersion();
+    this.startupFingerprintCheck();
   }
 
   // ---- 状态 / 发号 ----
@@ -209,7 +224,128 @@ export class SyncCore {
   }
 
   private writeState(): void {
-    atomicWriteJson(this.stateFile, { version: this.version, generated: utcNowStr() });
+    atomicWriteJson(this.stateFile, {
+      version: this.version,
+      generated: utcNowStr(),
+      fingerprint: this.fingerprintHash,
+      fingerprintAt: this.fingerprintAt,
+    });
+  }
+
+  // ---- 内容指纹 / 版本号自动前进（WO-03）----
+  /**
+   * 算一份仓库内容指纹：遍历生效规则覆盖的仓库路径，按每条规则的
+   * topLevelOnly / exclude 语义收集条目，条目串是「相对路径:size:mtimeMs」，
+   * 排序后整体 sha256。
+   *
+   * 只算元数据（不读文件内容）：1.7 万文件要毫秒级完成，
+   * 而 mtime+size 的组合已经足够灵敏——内容变了 size 或 mtime 必然变，
+   * 真正要防的是「改了库但版本号没动」，不是防篡改。
+   */
+  private fingerprint(): string {
+    const t0 = Date.now();
+    const items: string[] = [];
+    for (const entry of this.dirs) {
+      const relDir = normPosix(entry.path);
+      if (!relDir) continue;
+      const excludes = entry.exclude ?? [];
+      // 指纹按规则自身覆盖的仓库位置算（perAccount 规则只看服务端共享的那份路径，
+      // profiles/ 下每人一份的内容不进指纹——那是客户端数据，不是「库」）。
+      if (entry.perAccount || (entry.mode ?? "").toLowerCase() === "line-union") continue;
+      const absPath = this.absRepoPath(relDir);
+      if (!fs.existsSync(absPath)) continue;
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(absPath);
+      } catch {
+        continue;
+      }
+      if (st.isFile()) {
+        items.push(`${relDir}:${st.size}:${Math.floor(st.mtimeMs)}`);
+        continue;
+      }
+      if (entry.topLevelOnly === true) {
+        // 只比顶层：不递归，只记顶层文件
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(absPath, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const de of entries) {
+          if (!de.isFile()) continue;
+          if (de.name.startsWith(".")) continue;
+          const full = path.join(absPath, de.name);
+          try {
+            const fst = fs.statSync(full);
+            items.push(`${relDir}/${de.name}:${fst.size}:${Math.floor(fst.mtimeMs)}`);
+          } catch {}
+        }
+        continue;
+      }
+      for (const rel of walkFiles(absPath)) {
+        const relPosix = `${relDir}/${rel}`;
+        if (isExcluded(relPosix, excludes)) continue;
+        try {
+          const fst = fs.statSync(path.join(absPath, ...rel.split("/")));
+          items.push(`${relPosix}:${fst.size}:${Math.floor(fst.mtimeMs)}`);
+        } catch {}
+      }
+    }
+    items.sort();
+    const hash = crypto.createHash("sha256").update(items.join("\n"), "utf-8").digest("hex");
+    const cost = Date.now() - t0;
+    this.fingerprintHash = hash;
+    this.fingerprintAt = utcNowStr();
+    console.log(`[fingerprint] cost ${cost}ms / ${items.length} files`);
+    return hash;
+  }
+
+  /**
+   * 版本号 +1 的唯一出口。所有改库的地方都必须走这里，
+   * 否则「版本号没变」会让客户端以为没更新（2026-11-25 靠手工改 state.json 才救回来）。
+   */
+  bumpVersion(reason: string): void {
+    this.version += 1;
+    console.log(`[version] -> ${this.version} (${reason})`);
+    this.fingerprint();
+    this.writeState();
+  }
+
+  /**
+   * 启动自检：库里内容指纹和 state.json 记的对不上，说明有人在服务停止时改过库
+   * （直接拷文件、git checkout、手工编辑都算）。
+   * 这时候必须自动 +1，否则客户端只看版本号会一直拿到旧清单。
+   *  - state 里没有 fingerprint（老文件）→ 只写基线，不发号；
+   *  - 指纹一致 → 什么都不做。
+   */
+  private startupFingerprintCheck(): void {
+    let stored = "";
+    let storedAt = "";
+    try {
+      const raw = stripBom(fs.readFileSync(this.stateFile, "utf-8"));
+      const state = JSON.parse(raw);
+      if (typeof state?.fingerprint === "string") stored = state.fingerprint;
+      if (typeof state?.fingerprintAt === "string") storedAt = state.fingerprintAt;
+    } catch {
+      /* 没有 state 就当没有基线 */
+    }
+
+    if (!stored) {
+      this.fingerprint();
+      this.writeState();
+      return;
+    }
+
+    const now = this.fingerprint();
+    if (now === stored) return;
+
+    this.bumpVersion("drift");
+    this.driftWarning = {
+      detectedAt: this.fingerprintAt,
+      note: `库被外部改动，版本已自动 +1（上次基线 ${storedAt || "未知"}）`,
+    };
+    console.warn(`[drift] 库内容与 state.json 记录不一致，版本已自动抬到 ${this.version}`);
   }
 
   // ---- 整合包元信息（v0.4）----
@@ -506,7 +642,7 @@ export class SyncCore {
       };
     }
 
-    this.version += 1;
+    this.bumpVersion("submit");
     const stamp = new Date().toISOString().replace(/[-:.]/g, "").slice(0, 15) + "Z";
     const base = `v${this.version}-${stamp}`;
     const snapshotPath = path.join(this.snapshotDir, `${base}.tar.gz`);
@@ -516,7 +652,6 @@ export class SyncCore {
 
     atomicWriteFile(snapshotPath, body);
     atomicWriteJson(path.join(this.snapshotDir, `${base}.manifest.json`), newManifest);
-    this.writeState();
     this.pruneSnapshots();
 
     return {

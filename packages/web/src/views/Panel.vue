@@ -30,6 +30,16 @@
     </nav>
 
     <main>
+      <!-- 库被外部改动：启动自检发现内容指纹对不上，版本号已自动 +1（WO-03） -->
+      <div v-if="drift" class="banner warn-banner">
+        <div>
+          <b>检测到库被外部改动，版本已自动 +1（{{ fmtTime(drift.detectedAt) }}）</b>
+          <span class="muted">{{ drift.note }}。若是你手工改的，忽略即可。</span>
+        </div>
+        <span style="flex: 1"></span>
+        <button class="btn sm" @click="dismissDrift">知道了</button>
+      </div>
+
       <!-- 首次使用引导：没填整合包信息，或者规则还没成型（dirsCount 为 0） -->
       <div v-if="guide.show" class="banner">
         <div>
@@ -96,6 +106,25 @@ const guideBusy = ref(false)
 const presets = ref<PackPreset[]>([])
 /** GET /api/system 的结果：用来判断「还没配规则」（dirsCount === 0） */
 const sys = ref<SystemInfo | null>(null)
+
+/**
+ * 库被外部改动的提示（WO-03）。存的是「已关掉哪一次漂移」的时间戳：
+ * 同一份漂移不再打扰，换了新的（detectedAt 变了）就再提示一次。
+ */
+const DRIFT_KEY = 'mcsync.drift.dismissed'
+const driftSeenAt = ref(localStorage.getItem(DRIFT_KEY) ?? '')
+const drift = computed(() => {
+  const w = sys.value?.driftWarning
+  if (!w) return null
+  if (driftSeenAt.value === w.detectedAt) return null
+  return w
+})
+
+function dismissDrift(): void {
+  const at = sys.value?.driftWarning?.detectedAt ?? ''
+  driftSeenAt.value = at
+  localStorage.setItem(DRIFT_KEY, at)
+}
 
 const guide = computed(() => {
   const o = ov.value

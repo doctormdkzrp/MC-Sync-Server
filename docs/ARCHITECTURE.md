@@ -22,7 +22,7 @@ repo_root/                             权威库
 │   ├── journeymap/                     union 规则，按档案分开
 │   ├── config/a/b                     union 规则保留目录层级
 │   └── options.key.txt                line-union 抽出的按键行
-└── state.json                         版本号
+└── state.json                         版本号 + 内容指纹
 
 snapshots/                             每轮上交的 tar.gz 与同名 manifest.json，保留 snapshot_keep 份
 <data_dir>/                            回收站、版本历史、agent 包、meta.json
@@ -43,6 +43,26 @@ snapshots/                             每轮上交的 tar.gz 与同名 manifest
 `perAccount` 关闭时，`union` 规则直接用原路径，所有账号共用一份。
 
 `line-union` 只对单个文件生效，规则 `path` 必须是文件路径。落点由 `lineUnionRepoPath()` 计算：顶层文件写 `profiles/<档案>/<文件名>.key.txt`，嵌套文件保留目录写 `profiles/<档案>/<目录>/<文件名>.key.txt`。
+
+### 版本号与内容指纹
+
+版本号只有一个自增出口 `bumpVersion(reason)`：管理台上传/删除/改配置/改规则、客户端上交、回收站恢复、历史回滚、收进库，全部走它。每发一次号就把状态写进 `state.json` 并重算内容指纹：
+
+```json
+{"version": 25, "generated": "2026-11-26 00:16:31", "fingerprint": "9f2c…", "fingerprintAt": "2026-11-26 00:16:31"}
+```
+
+指纹 = 每条生效规则覆盖的文件（`perAccount` 与 `line-union` 除外，那是客户端个人数据）的「`相对路径:大小:mtime`」排序后取 sha256，只读元数据不读内容——1.7 万文件量级要在毫秒级算完。粒度是 `mtime` 毫秒 + 字节数，够灵敏，防的是「改了库但版本号没动」，不是防篡改。
+
+服务启动时用指纹和 `state.json` 里记的比一次：
+
+| 情况 | 结果 |
+| --- | --- |
+| 没有 `fingerprint`（老版本留下的 `state.json`） | 只把基线补写进去，版本号不动 |
+| 一致 | 什么都不做 |
+| 不一致 | 自动 `bumpVersion("drift")`，并在 `GET /api/system` 的 `driftWarning` 里挂一条记录，管理台首页显示红条 |
+
+外部改库（直接拷文件、`git checkout`、手工编辑）就是第三种情况，这是 2026-11-25 那次「字节数没变、版本号没变、客户端永远同步不过去」的兜底。
 
 ### 取键规则
 

@@ -76,11 +76,24 @@ Content-Type: application/json
   "adminEnabled": true,
   "instanceConfigured": true,
   "panelConfigured": true,
-  "version": 42
+  "version": 42,
+  "fingerprint": "9f2c…（64 位十六进制）",
+  "fingerprintAt": "2026-11-26 00:16:31",
+  "driftWarning": null
 }
 ```
 
 `version` 是当前仓库版本号，客户端对齐时用它判断是否需要重新取清单。
+
+`fingerprint` 是仓库内容的指纹（每条生效规则覆盖的文件的「相对路径:大小:mtime」排序后取 sha256），只在服务启动和版本号变化时重算一次，`/manifest` 请求不重算。`fingerprintAt` 是这条指纹的生成时间。
+
+`driftWarning` 平时是 `null`；服务启动时发现库内容和上次记录的指纹对不上（有人在服务停止时直接拷了文件、`git checkout`、手工编辑），说明版本号已经被外部改动作废，服务会自动把 `version` +1 并把这条记录写在这里：
+
+```json
+{"detectedAt": "2026-11-26 00:16:31", "note": "库被外部改动，版本已自动 +1（上次基线 2026-11-25 23:12:04）"}
+```
+
+管理台首页看到它就显示一条红条，点「知道了」按 `detectedAt` 记在本地，同一次漂移不再重复提示。
 
 ### GET /api/pack
 

@@ -9,6 +9,8 @@ body {
 .app-shell { width: 1180px; max-width: 100%; margin: 0 auto; padding-bottom: 48px; }
 
 .banner { background: #fff7e6; border-bottom: 1px solid #ffe0a3; color: #7a5200; font-size: 12.5px; padding: 6px 16px; }
+/* 库被外部改动：比普通引导更显眼，因为版本号已经被动了，用户需要知道为什么 */
+.banner.warn-banner { background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; color: #991b1b; padding: 8px 12px; margin-bottom: 12px; }
 header.top { background: #fff; border-bottom: 1px solid #e3e7eb; padding: 12px 16px; }
 .row { display: flex; align-items: center; gap: 12px; }
 .between { justify-content: space-between; }

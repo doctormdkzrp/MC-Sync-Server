@@ -208,6 +208,13 @@ export interface PresetApplyResult {
 
 // ---- 系统信息 ----
 
+export interface DriftWarning {
+  /** 发现漂移的时间（ISO 8601） */
+  detectedAt: string
+  /** 给人看的一句话 */
+  note: string
+}
+
 export interface SystemInfo {
   serverVersion: string
   protocol: number
@@ -221,6 +228,12 @@ export interface SystemInfo {
   instanceConfigured?: boolean
   panelConfigured?: boolean
   version?: number
+  /** 当前仓库内容指纹（sha256 十六进制） */
+  fingerprint?: string
+  /** 指纹计算时间 */
+  fingerprintAt?: string
+  /** 非空 = 本次启动发现库被外部改过、版本号已自动 +1 */
+  driftWarning?: DriftWarning | null
 }
 
 // ---- 同步到服务端实例：GET /api/sync/preview / POST /api/sync/apply ----
