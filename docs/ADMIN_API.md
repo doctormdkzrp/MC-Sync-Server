@@ -163,10 +163,12 @@ Content-Type: application/json
 | `keyStyle` | 否 | `prefix` / `option` | 取键方式 |
 | `exclude` | 否 | 字符串数组 | glob，如 `**/*.disabled` |
 | `syncAdds` | 否 | 布尔，默认 `true` | 「同步到实例」时是否允许新增 |
-| `syncRemoves` | 否 | 布尔，默认 `true` | 「同步到实例」时是否允许删除 |
+| `syncRemoves` | 否 | 布尔，默认 `true` | 「同步到实例」时是否允许删除。**仅对 `mods` 生效**，见下 |
 | `topLevelOnly` | 否 | 布尔，默认 `false` | 只比较顶层文件 |
 
 `mode=line-union` 且 `keyStyle=prefix` 时 `linePrefix` 必填。
+
+**删除权只给 `mods`**：`path !== "mods"` 的规则即使在配置里写了 `syncRemoves: true`，同步预览时也不会产生任何 `removes`，多出来的实例文件一律落进 `skippedRemoves`，并在该目录的差异里带上 `removesBlocked: "非 mods 目录不允许删除"`。这条是目录层面的硬规则，不是配置开关——`config`、`scripts`、`resourcepacks` 这些目录里既有模组运行时自动生成的文件，也有玩家在游戏里改出来的数据，删掉不可逆。内置模板给这些规则显式写了 `syncRemoves: false`，只是为了让 `config.json` 自解释。
 
 ### GET /api/dirs/rules
 
@@ -478,7 +480,11 @@ Content-Type: application/json
     {"path": "mods", "target": "/mcs-instance/mods", "synced": true,
      "adds": ["AAA-1.0.jar"], "updates": [], "removes": ["旧.jar"],
      "unchanged": 230, "skippedAdds": [], "skippedRemoves": [],
-     "note": ""}
+     "note": ""},
+    {"path": "config", "target": "/mcs-instance/config", "synced": true,
+     "adds": [], "updates": [], "removes": [],
+     "unchanged": 172, "skippedAdds": [], "skippedRemoves": ["gtit/trade/pages.json"],
+     "removesBlocked": "非 mods 目录不允许删除", "note": ""}
   ],
   "totals": {"adds": 1, "updates": 0, "removes": 1, "unchanged": 230},
   "adds": ["mods/AAA-1.0.jar"],
@@ -491,7 +497,7 @@ Content-Type: application/json
 
 `totals` 与四个顶层数组是给界面直接用的汇总，路径都带目录前缀。
 
-`skippedAdds` 对应 `syncAdds:false`：实例上没有的文件不新增。`skippedRemoves` 对应 `syncRemoves:false`：实例上独有的文件不删。
+`skippedAdds` 对应 `syncAdds:false`：实例上没有的文件不新增。`skippedRemoves` 有两种来源：一是 `syncRemoves:false` 的配置选择，二是**非 `mods` 目录的硬规则**——后者会在该目录的明细里额外带上 `"removesBlocked": "非 mods 目录不允许删除"`，用来区分「你选了不删」和「系统不让删」。前端据此把后者展示成「服务端自有文件，不同步也不删除」。
 
 只有 `tier=authoritative` + `mode=mirror` + `owner` 不是 `client` + 非 `perAccount` 的规则参与同步。`mods` 目录里类型为 `client` 的 jar 跳过。
 

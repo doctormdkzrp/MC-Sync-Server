@@ -17,7 +17,11 @@ export interface DirRule {
   localPath?: string;
   /** v0.4：推到服务端实例时，允许新增服务端没有的文件（默认 true） */
   syncAdds?: boolean;
-  /** v0.4：推到服务端实例时，允许删除服务端多出来的文件（默认 true） */
+  /**
+   * v0.4：允许删除服务端实例上多出来的文件（**仅对 mods 生效**）。
+   * 其它目录一律走 skippedRemoves——那里的文件可能是模组运行时生成的，
+   * 也可能是用户在游戏里改出来的数据，删掉不可逆。默认 true。
+   */
   syncRemoves?: boolean;
   /** v0.4：只比较顶层文件，不进子目录（mods 这种平铺目录用，默认 false） */
   topLevelOnly?: boolean;

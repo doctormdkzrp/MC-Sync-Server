@@ -55,6 +55,9 @@
             <th>谁要</th>
             <th>方式</th>
             <th>按账号</th>
+            <th style="width: 88px">允许新增</th>
+            <th style="width: 88px">允许删除</th>
+            <th style="width: 88px">只比顶层</th>
             <th>行前缀 / 取键</th>
             <th>排除</th>
             <th class="right">操作</th>
@@ -87,6 +90,30 @@
             </td>
             <td style="text-align: center">
               <el-checkbox v-model="r.perAccount" />
+            </td>
+            <td style="text-align: center">
+              <el-checkbox :model-value="r.syncAdds !== false" @update:model-value="setSyncAdds(r, $event)" />
+            </td>
+            <td style="text-align: center">
+              <el-tooltip
+                :disabled="r.path === 'mods'"
+                content="只有 mods 目录允许删除服务端文件"
+                placement="top"
+              >
+                <span>
+                  <el-checkbox
+                    :model-value="r.syncRemoves !== false"
+                    :disabled="r.path !== 'mods'"
+                    @update:model-value="setSyncRemoves(r, $event)"
+                  />
+                </span>
+              </el-tooltip>
+            </td>
+            <td style="text-align: center">
+              <el-checkbox
+                :model-value="r.topLevelOnly === true"
+                @update:model-value="setTopLevelOnly(r, $event)"
+              />
             </td>
             <td>
               <template v-if="r.mode === 'line-union'">
@@ -137,6 +164,8 @@
           <b>层</b> authoritative=服务端说了算、union=并集；
           <b>方式</b> mirror=整份覆盖、union=每个档案各一份、line-union=一行一项地合；
           <b>按账号</b> 勾上则每个游戏档案各存一份；<b>排除</b> 用 glob（如 <span class="mono">**/*.bak</span>）。
+          <b>允许删除</b> 只有 <span class="mono">mods</span> 能开 —— 其它目录里既有模组运行时生成的文件，
+          也有你在游戏里改出来的数据，删掉不可逆，所以固定为「可覆盖、可新增、不删除」。
         </span>
       </div>
     </div>
@@ -220,6 +249,29 @@ function removeExclude(r: DirRule, gi: number): void {
   const next = cur.filter((_, idx) => idx !== gi)
   if (next.length) r.exclude = next
   else delete r.exclude
+}
+
+/**
+ * 三个开关的写入口径：默认值不落盘（保持 config.json 干净），
+ * 只有偏离默认才写具体值。
+ *  - 允许新增：默认 true，取消勾选才写 syncAdds:false
+ *  - 允许删除：默认 true，取消勾选才写 syncRemoves:false
+ *  - 只比顶层：默认 false，勾上才写 topLevelOnly:true
+ */
+function setSyncAdds(r: DirRule, on: boolean | string | number): void {
+  if (on) delete r.syncAdds
+  else r.syncAdds = false
+}
+
+function setSyncRemoves(r: DirRule, on: boolean | string | number): void {
+  // 非 mods 目录不允许删除：勾了也当没勾（UI 上本来就是 disabled，这里再兜一层）
+  if (on && r.path === 'mods') delete r.syncRemoves
+  else r.syncRemoves = false
+}
+
+function setTopLevelOnly(r: DirRule, on: boolean | string | number): void {
+  if (on) r.topLevelOnly = true
+  else delete r.topLevelOnly
 }
 
 /** 后端回填：不触发自动校验，也不留旧的错误列表 */
@@ -331,6 +383,19 @@ async function checkNow(): Promise<void> {
   }
 }
 
+/**
+ * 保存前的兜底：非 mods 目录一律钉死 syncRemoves:false。
+ * 后端 diffRule() 已经硬拦了，但让存下去的 config 也自解释，
+ * 免得以后有人手改配置文件时以为那些目录真的会删。
+ */
+function forSave(list: DirRule[]): DirRule[] {
+  return list.map((r) => {
+    const path = (r.path || '').trim()
+    if (path === 'mods') return { ...r, path }
+    return { ...r, path, syncRemoves: false }
+  })
+}
+
 async function save(): Promise<void> {
   busy.value = true
   try {
@@ -339,7 +404,7 @@ async function save(): Promise<void> {
       warn('规则还有问题，先按上面的提示改掉再保存')
       return
     }
-    const res = await api.saveRules(rules.value)
+    const res = await api.saveRules(forSave(rules.value))
     setRulesFrom(res.rules)
     normalized.value = clone(res.rules || [])
     overridden.value = !!res.overridden

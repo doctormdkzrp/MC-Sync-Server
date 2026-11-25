@@ -7,6 +7,12 @@ import type { DirRule, PackInfo } from "../config.js";
  * 原则只有一条 —— **默认只同步「服务端也必须有」的东西**，
  * 客户端私有的（journeymap、screenshots、saves、logs）默认不同步，
  * 需要的人自己加一条 union 规则。
+ *
+ * **删除权只给 mods**：mods 目录必须严格对齐（多一份 jar 就会导致同 modid 重复、
+ * 游戏起不来），所以镜像同步时要能删。其它目录（config、scripts、resourcepacks……）
+ * 里既有模组运行时自动生成的文件，也有用户在游戏里改出来的数据，删掉就是不可逆的数据丢失
+ * （2026-11-25 事故删掉 7294 个文件）。真正的拦截在 mcinstance.ts 的 diffRule()，
+ * 模板里显式写 syncRemoves:false 是为了让保存下来的 config.json 自解释。
  */
 export interface PackPreset {
   id: string;
@@ -14,6 +20,14 @@ export interface PackPreset {
   description: string;
   pack: PackInfo;
   dirs: DirRule[];
+}
+
+/**
+ * 非 mods 的镜像规则：可新增、可覆盖，**不可删除**。
+ * 用工厂函数而不是逐条写字面量，是为了让以后新增的模板规则不可能漏掉 syncRemoves:false。
+ */
+function mirrorNoDelete(path: string, extra: Partial<DirRule> = {}): DirRule {
+  return { path, tier: "authoritative", owner: "both", mode: "mirror", ...extra, syncRemoves: false };
 }
 
 /** mods 基本每个整合包都一样：服务端与客户端必须一致，客户端专属的靠 client_only_mods 过滤。 */
@@ -25,7 +39,7 @@ const MODS: DirRule = {
   exclude: ["**/*.disabled", "**/*.part", "**/*.tmp"],
 };
 
-const CONFIG: DirRule = { path: "config", tier: "authoritative", owner: "both", mode: "mirror" };
+const CONFIG: DirRule = mirrorNoDelete("config");
 
 /**
  * 纯客户端 mod 名单：这些 mod 在服务端装上会直接崩服或毫无意义，
@@ -88,9 +102,9 @@ export const PACK_PRESETS: PackPreset[] = [
     dirs: [
       MODS,
       CONFIG,
-      { path: "scripts", tier: "authoritative", owner: "both", mode: "mirror" },
-      { path: "resourcepacks", tier: "authoritative", owner: "both", mode: "mirror" },
-      { path: "resources", tier: "authoritative", owner: "both", mode: "mirror" },
+      mirrorNoDelete("scripts"),
+      mirrorNoDelete("resourcepacks"),
+      mirrorNoDelete("resources"),
       { path: "journeymap", tier: "union", owner: "client", mode: "union", perAccount: true },
       { path: "schematics", tier: "union", owner: "client", mode: "union", perAccount: true },
       {
@@ -113,11 +127,11 @@ export const PACK_PRESETS: PackPreset[] = [
     dirs: [
       MODS,
       CONFIG,
-      { path: "defaultconfigs", tier: "authoritative", owner: "both", mode: "mirror" },
-      { path: "kubejs", tier: "authoritative", owner: "both", mode: "mirror" },
-      { path: "scripts", tier: "authoritative", owner: "both", mode: "mirror" },
-      { path: "resourcepacks", tier: "authoritative", owner: "both", mode: "mirror" },
-      { path: "serverconfig", tier: "authoritative", owner: "server", mode: "mirror" },
+      mirrorNoDelete("defaultconfigs"),
+      mirrorNoDelete("kubejs"),
+      mirrorNoDelete("scripts"),
+      mirrorNoDelete("resourcepacks"),
+      mirrorNoDelete("serverconfig", { owner: "server" }),
       { path: "saves", tier: "union", owner: "client", mode: "union", perAccount: true },
       { path: "journeymap", tier: "union", owner: "client", mode: "union", perAccount: true },
       {
@@ -140,9 +154,9 @@ export const PACK_PRESETS: PackPreset[] = [
     dirs: [
       MODS,
       CONFIG,
-      { path: "defaultconfigs", tier: "authoritative", owner: "both", mode: "mirror" },
-      { path: "datapacks", tier: "authoritative", owner: "both", mode: "mirror" },
-      { path: "resourcepacks", tier: "authoritative", owner: "both", mode: "mirror" },
+      mirrorNoDelete("defaultconfigs"),
+      mirrorNoDelete("datapacks"),
+      mirrorNoDelete("resourcepacks"),
       { path: "saves", tier: "union", owner: "client", mode: "union", perAccount: true },
       { path: "journeymap", tier: "union", owner: "client", mode: "union", perAccount: true },
       {

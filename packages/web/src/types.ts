@@ -238,9 +238,11 @@ export interface DirDiff {
   removes: string[]
   unchanged: number
   /** 不推的：实例上没有对应位置 */
-  skippedAdds: number
+  skippedAdds: string[]
   /** 不删的：实例上独有的文件 */
-  skippedRemoves: number
+  skippedRemoves: string[]
+  /** 非空 = 这些 skippedRemoves 是被「非 mods 目录不许删」的硬规则拦下来的 */
+  removesBlocked?: string
   note?: string
 }
 

@@ -104,12 +104,15 @@ interface Ctx {
   repo: string;
   app: FastifyInstance;
   cookie: string;
+  cfg: ServerConfig;
+  core: SyncCore;
+  instance: McInstance;
   write(rel: string, data: Buffer | string): void;
   read(rel: string): Buffer;
   exists(rel: string): boolean;
 }
 
-async function makeCtx(): Promise<Ctx> {
+async function makeCtx(dirs: DirRule[] = DIRS): Promise<Ctx> {
   const tmp = mkTmp("mc-sync-admin-");
   const repo = path.join(tmp, "repo");
   for (const d of ["mods", "config", "resourcepacks", "journeymap"]) {
@@ -124,7 +127,7 @@ async function makeCtx(): Promise<Ctx> {
     snapshot_dir: path.join(tmp, "snapshots"),
     snapshot_keep: 5,
     submit_token: "submit-token",
-    dirs: DIRS,
+    dirs,
     admin: {
       enabled: true,
       token: ADMIN_TOKEN,
@@ -147,6 +150,9 @@ async function makeCtx(): Promise<Ctx> {
     repo,
     app,
     cookie: "",
+    cfg,
+    core,
+    instance,
     write(rel, data) {
       const p = path.join(repo, ...rel.split("/"));
       fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -410,6 +416,85 @@ test("清单刷新只动版本缓存、不动数据", async () => {
   const r = await json(ctx, { method: "POST", url: "/api/manifest/refresh" });
   assert.equal(r.body.ok, true);
   assert.equal(r.body.version, 1);
+});
+
+// ---- WO-01：删除权只给 mods ----
+
+test("WO-01：config 规则即使 syncRemoves:true 也不产生 removes", async () => {
+  // 故意把 config 写成「允许删除」，验证硬规则而不是配置在兜底
+  const ctx = await makeCtx([
+    { path: "mods", tier: "authoritative", owner: "both", mode: "mirror" },
+    { path: "config", tier: "authoritative", owner: "both", mode: "mirror", syncRemoves: true },
+  ]);
+  ctx.write("config/a.cfg", "cfg1");
+  fs.writeFileSync(path.join(ctx.tmp, "mcs-config", "a.cfg"), "cfg1");
+  fs.writeFileSync(path.join(ctx.tmp, "mcs-config", "b.cfg"), "只在实例上");
+
+  const prev = await json(ctx, { method: "GET", url: "/api/sync/preview" });
+  assert.equal(prev.status, 200);
+  const cfgDiff = prev.body.dirs.find((d: any) => d.path === "config");
+  assert.deepEqual(cfgDiff.removes, []);
+  assert.deepEqual(cfgDiff.skippedRemoves, ["b.cfg"]);
+  assert.equal(cfgDiff.removesBlocked, "非 mods 目录不允许删除");
+  // plan() 拍平后的顶层字段也不该有 config 的删除项
+  assert.ok(!prev.body.removes.includes("config/b.cfg"));
+});
+
+test("WO-01：mods 规则 syncRemoves:true 行为与改动前一致", async () => {
+  const ctx = await makeCtx([
+    { path: "mods", tier: "authoritative", owner: "both", mode: "mirror", syncRemoves: true },
+  ]);
+  ctx.write("mods/AAA-1.0.jar", "aaa");
+  fs.writeFileSync(path.join(ctx.tmp, "mcs-mods", "AAA-1.0.jar"), "old");
+  fs.writeFileSync(path.join(ctx.tmp, "mcs-mods", "stale.jar"), "stale");
+
+  const prev = await json(ctx, { method: "GET", url: "/api/sync/preview" });
+  assert.ok(prev.body.removes.includes("mods/stale.jar"));
+  const modsDiff = prev.body.dirs.find((d: any) => d.path === "mods");
+  assert.equal(modsDiff.removesBlocked, undefined);
+
+  const app2 = await json(ctx, { method: "POST", url: "/api/sync/apply" });
+  assert.equal(app2.body.removed, 1);
+  assert.ok(!fs.existsSync(path.join(ctx.tmp, "mcs-mods", "stale.jar")));
+});
+
+test("WO-01：mods 规则 syncRemoves:false 进 skippedRemoves（回归）", async () => {
+  const ctx = await makeCtx([
+    { path: "mods", tier: "authoritative", owner: "both", mode: "mirror", syncRemoves: false },
+  ]);
+  ctx.write("mods/AAA-1.0.jar", "aaa");
+  fs.writeFileSync(path.join(ctx.tmp, "mcs-mods", "stale.jar"), "stale");
+
+  const prev = await json(ctx, { method: "GET", url: "/api/sync/preview" });
+  assert.deepEqual(prev.body.removes, []);
+  assert.ok(prev.body.skippedRemoves.includes("mods/stale.jar"));
+  // mods 是「允许删」的目录，所以不是被硬规则拦的，不该有 removesBlocked
+  const modsDiff = prev.body.dirs.find((d: any) => d.path === "mods");
+  assert.equal(modsDiff.removesBlocked, undefined);
+
+  const app2 = await json(ctx, { method: "POST", url: "/api/sync/apply" });
+  assert.equal(app2.body.removed, 0);
+  assert.ok(fs.existsSync(path.join(ctx.tmp, "mcs-mods", "stale.jar")));
+});
+
+test("WO-01：apply() 在 config 存在多余文件时不删任何文件", async () => {
+  // 这就是 2026-11-25 事故的复现：config 下多出来的文件必须原样留在实例上
+  const ctx = await makeCtx([
+    { path: "mods", tier: "authoritative", owner: "both", mode: "mirror" },
+    { path: "config", tier: "authoritative", owner: "both", mode: "mirror" },
+  ]);
+  ctx.write("config/a.cfg", "cfg1");
+  ctx.write("config/shared.cfg", "new");
+  fs.writeFileSync(path.join(ctx.tmp, "mcs-config", "a.cfg"), "cfg1");
+  fs.writeFileSync(path.join(ctx.tmp, "mcs-config", "b.cfg"), "只在这里有");
+  fs.writeFileSync(path.join(ctx.tmp, "mcs-config", "shared.cfg"), "old");
+
+  const app2 = await json(ctx, { method: "POST", url: "/api/sync/apply" });
+  assert.equal(app2.status, 200);
+  assert.equal(app2.body.removed, 0);
+  assert.ok(fs.existsSync(path.join(ctx.tmp, "mcs-config", "b.cfg"))); // 关键：还在
+  assert.equal(fs.readFileSync(path.join(ctx.tmp, "mcs-config", "b.cfg"), "utf-8"), "只在这里有");
+  assert.equal(fs.readFileSync(path.join(ctx.tmp, "mcs-config", "shared.cfg"), "utf-8"), "new"); // 覆盖仍然生效
 });
 
 test("agent 包上传/查看/下载 + 客户端版本上报", async () => {

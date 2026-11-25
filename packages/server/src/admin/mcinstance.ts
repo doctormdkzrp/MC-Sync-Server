@@ -23,6 +23,12 @@ export interface DirDiff {
   skippedAdds: string[];
   /** 不删的：实例上独有的文件 */
   skippedRemoves: string[];
+  /**
+   * 该规则原本会删、但被目录层面的硬规则拦下来了（目前只有「非 mods 目录不许删」）。
+   * 有值时说明 skippedRemoves 不是配置选择的结果，而是被兜底保护住的，
+   * 前端据此提示「这些是服务端自有的，不同步也不删」。
+   */
+  removesBlocked?: string;
   /** 为什么不同步 */
   note?: string;
 }
@@ -263,12 +269,17 @@ export class McInstance {
     }
 
     if (fs.existsSync(target)) {
+      // 删除权只给 mods：镜像同步在其它目录「删掉实例独有文件」是不可逆的数据丢失
+      // （2026-11-25 事故：config/ 下 172 个模组自生成文件与用户游戏内配的交易页被一并删掉）。
+      // 这里不是靠 rule.syncRemoves 兜，而是目录层面的硬规则——模板写错、旧配置没更新都拦得住。
+      const mayRemove = relDir === "mods";
+      if (!mayRemove) out.removesBlocked = "非 mods 目录不允许删除";
       const keep = new Set(((this.mcs.keepFiles as string[]) ?? []).map((s) => s.toLowerCase()));
       for (const rel of listFiles(target, topLevelOnly)) {
         if (relDir === "mods" && rel.includes("/") && topLevelOnly) continue;
         if (keep.has(path.basename(rel).toLowerCase())) continue;
         if (!srcSet.has(rel)) {
-          if (rule.syncRemoves === false) out.skippedRemoves.push(rel);
+          if (!mayRemove || rule.syncRemoves === false) out.skippedRemoves.push(rel);
           else out.removes.push(rel);
         }
       }
