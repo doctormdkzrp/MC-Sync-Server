@@ -736,6 +736,125 @@ test("WO-02：路径带 .. 或绝对是绝对路径 → 400，仓库里不留东
   assert.ok(!ctx.exists("escape.cfg"), "越界路径不能在仓库根上留下文件");
 });
 
+// ---- WO-05：改库之后清单缓存必须失效 ----
+
+test("WO-05：收进库之后不点刷新，/manifest 的版本号与 /health 一致且新文件可见", async () => {
+  const ctx = await makeAdoptCtx();
+
+  // 先拉一次清单，把缓存建立起来（真实场景：用户先看过预览/清单才去点收进库）
+  const before = await manifestOf(ctx);
+  assert.ok(!before.files.some((f: any) => f.path === "config/gtit/trade/pages.json"), "收之前清单里不该有");
+  assert.equal(before.version, ctx.core.version);
+
+  const r = await json(ctx, {
+    method: "POST",
+    url: "/api/instance/adopt",
+    payload: { paths: ["config/gtit/trade/pages.json"] },
+  });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.adopted, ["config/gtit/trade/pages.json"]);
+
+  // 关键：中间不调 /api/manifest/refresh
+  const health = await json(ctx, { method: "GET", url: "/health" });
+  const sys = await json(ctx, { method: "GET", url: "/api/system" });
+  const after = await manifestOf(ctx);
+
+  assert.equal(health.body.version, r.body.version, "/health 要和 adopt 返回的版本号一致");
+  assert.equal(sys.body.version, r.body.version, "/api/system 要和 adopt 返回的版本号一致");
+  assert.equal(after.version, r.body.version, "/manifest 必须立刻跟上，不能还是旧版本号");
+  assert.ok(
+    after.files.some((f: any) => f.path === "config/gtit/trade/pages.json"),
+    "新收进库的文件必须立刻出现在清单里，否则客户端永远拿不到"
+  );
+});
+
+test("WO-05：删除文件之后不点刷新，清单里该文件已消失且版本号 +1", async () => {
+  const ctx = await makeAdoptCtx();
+
+  // 先拉清单建立缓存，确认待删文件在清单里
+  const before = await manifestOf(ctx);
+  assert.ok(before.files.some((f: any) => f.path === "config/a.cfg"), "删之前清单里要有");
+  const versionBefore = before.version;
+
+  const del = await json(ctx, { method: "DELETE", url: "/api/dirs/file?path=config/a.cfg" });
+  assert.equal(del.status, 200);
+
+  const after = await manifestOf(ctx);
+  assert.equal(after.version, versionBefore + 1, "删一个文件只发一次号");
+  assert.ok(!after.files.some((f: any) => f.path === "config/a.cfg"), "删掉的文件必须立刻从清单里消失");
+
+  const health = await json(ctx, { method: "GET", url: "/health" });
+  assert.equal(health.body.version, after.version, "/health 与 /manifest 不能各说各话");
+});
+
+test("WO-05：submit() 之后版本只 +1 一次，清单里能立刻看到上交的 union 档", async () => {
+  const ctx = await makeCtx();
+  // 先拉清单建立缓存
+  const before = await manifestOf(ctx, "default");
+  const versionBefore = before.version;
+  assert.ok(!before.files.some((f: any) => f.localPath === "journeymap/x.txt"));
+
+  const obj = await submitTar(ctx, { "journeymap/x.txt": "from-client" }, "default");
+  assert.equal(obj.version, versionBefore + 1, "一次 submit 只能 +1，不能因为 bumpVersion 与旧的 invalidate 重复而多发");
+
+  const after = await manifestOf(ctx, "default");
+  assert.equal(after.version, obj.version, "/manifest 要跟上 submit 的版本号");
+  assert.ok(
+    after.files.some((f: any) => f.localPath === "journeymap/x.txt"),
+    "上交的文件必须立刻在清单里（journeymap 是 perAccount，清单里的 path 带 profiles/<档案>/ 前缀，用 localPath 比）"
+  );
+});
+
+test("WO-05：保存 config 之后不点刷新，清单里立刻是新内容（不是旧 sha256）", async () => {
+  const ctx = await makeAdoptCtx();
+
+  // 先拉清单建立缓存，记下 a.cfg 原来的 sha256
+  const before = await manifestOf(ctx);
+  const oldEntry = before.files.find((f: any) => f.localPath === "config/a.cfg");
+  assert.ok(oldEntry, "夹具里要有 config/a.cfg");
+  const oldSha = oldEntry.sha256;
+  const versionBefore = before.version;
+
+  const save = await json(ctx, {
+    method: "PUT",
+    url: "/api/config/file",
+    payload: { path: "config/a.cfg", content: "a-改过了" },
+  });
+  assert.equal(save.status, 200);
+
+  const after = await manifestOf(ctx);
+  const newEntry = after.files.find((f: any) => f.localPath === "config/a.cfg");
+  assert.ok(newEntry, "改完还得在清单里");
+  assert.notEqual(newEntry.sha256, oldSha, "清单里的 sha256 必须是改后的，否则客户端以为没变、不会下载");
+  assert.equal(newEntry.size, Buffer.byteLength("a-改过了"), "size 也要跟着更新");
+  assert.equal(after.version, versionBefore + 1, "保存 config 发一次号");
+  assert.equal(after.version, ctx.core.version, "清单版本号要和服务端版本号一致");
+});
+
+test("WO-05：套用模板之后清单立刻按新规则重建，不需要再点刷新", async () => {
+  const ctx = await makeCtx();
+  ctx.write("mods/AAA-1.0.jar", "jarbytes");
+  ctx.write("config/a.cfg", "a");
+
+  // 先拉清单建立缓存（此时按 DIRS 的四条规则）
+  const before = await manifestOf(ctx);
+  const versionBefore = before.version;
+
+  // 套用 gtnh 模板：规则与夹具的 DIRS 不同（多出 scripts/resourcepacks/resources）
+  const preset = await json(ctx, { method: "POST", url: "/api/dirs/rules/preset", payload: { id: "gtnh" } });
+  assert.equal(preset.status, 200);
+
+  const after = await manifestOf(ctx);
+  assert.equal(after.version, ctx.core.version, "清单版本号必须与服务端一致");
+  assert.ok(after.version > versionBefore, "改规则要发号");
+  // 规则变了，清单的 dirs 段必须跟着变（旧缓存会一直报着旧的四条规则）
+  assert.ok(
+    JSON.stringify(after.dirs) !== JSON.stringify(before.dirs),
+    "规则改完之后清单的 dirs 段必须重建，不能还是旧缓存"
+  );
+  assert.ok(after.dirs.length > before.dirs.length, "gtnh 模板的规则条数比夹具多");
+});
+
 test("agent 包上传/查看/下载 + 客户端版本上报", async () => {
   const ctx = await makeCtx();
   const mp = multipart({ version: "0.3.0" }, { name: "agent.jar", data: Buffer.from("JARDATA") });

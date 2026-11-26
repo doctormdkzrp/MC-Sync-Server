@@ -304,12 +304,18 @@ export class SyncCore {
   /**
    * 版本号 +1 的唯一出口。所有改库的地方都必须走这里，
    * 否则「版本号没变」会让客户端以为没更新（2026-11-25 靠手工改 state.json 才救回来）。
+   *
+   * 发完号必须把清单缓存一起清掉：清单是按档案缓存的，只发号不失效，
+   * 客户端拿到的还是旧清单 —— 管理台显示「成功（版本 6）」而 /manifest 还停在 5，
+   * 新文件永远下发不出去（WO-05 实测：收进库之后立刻取清单，版本号还是旧的、
+   * files 里也没有刚收的文件）。
    */
   bumpVersion(reason: string): void {
     this.version += 1;
     console.log(`[version] -> ${this.version} (${reason})`);
     this.fingerprint();
     this.writeState();
+    this.invalidateManifest();
   }
 
   /**
@@ -647,7 +653,7 @@ export class SyncCore {
     const base = `v${this.version}-${stamp}`;
     const snapshotPath = path.join(this.snapshotDir, `${base}.tar.gz`);
 
-    this.invalidateManifest();
+    // 清单缓存已由 bumpVersion 清掉，这里直接重建。
     const newManifest = this.getManifest(profile);
 
     atomicWriteFile(snapshotPath, body);

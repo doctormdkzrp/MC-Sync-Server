@@ -12,6 +12,7 @@
 | 2 | `WO-03-版本号自动.md` | WO-01（同一批改动，避免 rebase 冲突） | 服务端 + 前端 |
 | 3 | `WO-02-服务端自有文件收进库.md` | WO-03 的 `bumpVersion` | 服务端 + 前端 |
 | 4 | `WO-04-agent-mods阻塞与fail-closed.md` | 无（独立，可并行） | agent（Gradle） |
+| 5 | `WO-05-清单缓存失效.md` | WO-03（同一个 `bumpVersion`） | 服务端 |
 
 ## 全局硬约束
 
