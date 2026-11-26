@@ -1199,6 +1199,10 @@ test("一键接入的 .ps1 公开可取、带 BOM、不含提交令牌", async (
   assert.match(body, /-javaagent/);
   assert.match(body, /\.minecraft/);
   assert.ok(!body.includes("submit-token"), "公开脚本里不能出现提交令牌");
+  // Prism 的 INI 会把反斜杠当转义吃掉，instance.cfg 里必须写正斜杠
+  assert.ok(body.includes("$posixJar"), "instance.cfg 里的路径要转成正斜杠");
+  // 继承已有配置里的 keepGlobs / accounts —— 丢了会删错文件（2026-11-26 删过 279 个）
+  assert.ok(body.includes("if ($carry)"), "要继承已有配置");
 });
 
 test("一键接入的 .cmd 必须登录；内容含服务端地址与提交令牌，并指向 .ps1", async () => {

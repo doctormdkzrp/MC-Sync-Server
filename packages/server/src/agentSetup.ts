@@ -249,14 +249,33 @@ Write-Host ('      ' + $target.McDir) -ForegroundColor DarkGray
 $agentDir = Join-Path $target.McDir '.mcsync'
 $jarPath = Join-Path $agentDir 'gtnh-sync-agent.jar'
 $cfgPath = Join-Path $agentDir 'agent-config.json'
-$agentArg = '-javaagent:' + $jarPath + '=' + $cfgPath
-if ($agentArg -match '\\s') { $agentArg = '-javaagent:"' + $jarPath + '=' + $cfgPath + '"' }
+# instance.cfg 里的路径**一律用正斜杠**：Prism 的 INI 读反斜杠会把 \X 当成转义吃掉
+# （2026-11-26 实测：写成反斜杠后 Prism 重写时会变成 E:rismLaunchernstances…，游戏起不来）
+$posixJar = $jarPath -replace '\\\\', '/'
+$posixCfg = $cfgPath -replace '\\\\', '/'
+$agentArg = '-javaagent:' + $posixJar + '=' + $posixCfg
+if ($posixJar -match '\\s') { $agentArg = '-javaagent:"' + $posixJar + '=' + $posixCfg + '"' }
+
+# 已有的配置要继承：keepGlobs / ignoreGlobs / accounts / fullCheck 这些是人手工调过的，
+# 用默认值覆盖会直接导致客户端把该留的文件当多余删掉（2026-11-26 就这么删了 279 个文件）。
+$carry = $null
+$carryFrom = ''
+foreach ($cand in @($cfgPath, (Join-Path $target.Dir 'gtnh-sync\\gtnh-sync-agent.json'), (Join-Path $target.Dir 'gtnh-sync\\agent-config.json'))) {
+  if (Test-Path -LiteralPath $cand) {
+    try {
+      $carry = Get-Content -LiteralPath $cand -Raw | ConvertFrom-Json
+      $carryFrom = $cand
+      break
+    } catch { $carry = $null }
+  }
+}
 
 $oldCfg = Join-Path $target.Dir 'gtnh-sync\\gtnh-sync-agent.json'
 if (Test-Path -LiteralPath $oldCfg) {
   Write-Warn2 ('检测到旧的 gtnh-sync 安装：' + $oldCfg)
-  Write-Warn2 '新的会装到 .mcsync，旧目录不会自动删；接入成功后可以手工删掉旧的 gtnh-sync 目录。'
+  Write-Warn2 'keepGlobs / 账号映射会从它继承过来；旧目录不会自动删，接入成功后可手工删掉。'
 }
+if ($carry) { Write-Ok ('继承已有配置：' + $carryFrom) }
 
 if ($DryRun) {
   Write-Step 'DryRun：只显示计划，不写任何文件'
@@ -294,9 +313,24 @@ $cfg = [ordered]@{
   modsBlockingSeconds    = 300
   modsBlockingFailClosed = $true
 }
+
+# 继承已有配置里人手工调过的字段（这些字段丢一个就可能删错文件）
+if ($carry) {
+  if ($carry.keepGlobs) {
+    $merged = @(@($carry.keepGlobs) + @('mods/*.jar.disabled')) | Where-Object { $_ } | Select-Object -Unique
+    $cfg.keepGlobs = @($merged)
+  }
+  if ($carry.ignoreGlobs) {
+    $cfg.ignoreGlobs = @(@($carry.ignoreGlobs) + @('**/*.log')) | Where-Object { $_ } | Select-Object -Unique
+  }
+  if ($carry.accounts) { $cfg.accounts = $carry.accounts }
+  if ($null -ne $carry.fullCheck) { $cfg.fullCheck = $carry.fullCheck }
+  if ($carry.usernameWaitSeconds) { $cfg.usernameWaitSeconds = $carry.usernameWaitSeconds }
+  if ($carry.defaultProfile) { $cfg.defaultProfile = $carry.defaultProfile }
+}
 $json = $cfg | ConvertTo-Json -Depth 5
 [System.IO.File]::WriteAllText($cfgPath, $json, (New-Object System.Text.UTF8Encoding($false)))
-Write-Ok $cfgPath
+
 
 # ---------- 5. 改 instance.cfg ----------
 Write-Step '把 -javaagent 写进启动参数'
@@ -321,8 +355,10 @@ if (-not (Test-Path -LiteralPath $target.InstCfg)) {
   }
   $existing = ''
   if ($jvmOld) { $existing = $jvmOld.Trim() }
-  $existing = [regex]::Replace($existing, '-javaagent:\\S*(gtnh-sync-agent|gtnh-sync-bootstrap)\\.jar\\S*', '').Trim()
-  $existing = [regex]::Replace($existing, '-javaagent:"[^"]*(gtnh-sync-agent|gtnh-sync-bootstrap)\\.jar[^"]*"', '').Trim()
+  # 去掉旧的同步器参数：先删带引号的，再删不带引号的；匹配 mcsync / gtnh-sync 任一写法
+  # （历史上有 G:/gtnh-sync/… 的正斜杠写法，也有被 Prism 吃掉反斜杠后的 t nh-sync 残体）
+  $existing = [regex]::Replace($existing, '-javaagent:"[^"]*(mcsync|gtnh-sync)[^"]*"', '').Trim()
+  $existing = [regex]::Replace($existing, '-javaagent:\S*(mcsync|gtnh-sync)\S*', '').Trim()
   $newJvm = $agentArg
   if ($existing) { $newJvm = $existing + ' ' + $agentArg }
   $out.Add('OverrideJavaArgs=true')
