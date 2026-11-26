@@ -1183,3 +1183,38 @@ test("策略：能读到「当前生效的规则」列表（管理台照着显�
   assert.equal(rule.linePrefix, "B:");
   assert.equal(rule.keyStyle, "option");
 });
+
+// ---------------------------------------------------------------------------
+// 一键接入器（.cmd + .ps1）
+// ---------------------------------------------------------------------------
+
+test("一键接入的 .ps1 公开可取、带 BOM、不含提交令牌", async () => {
+  const ctx = await makeCtx();
+  const res = await ctx.app.inject({ method: "GET", url: "/api/agent/setup.ps1" });
+  assert.equal(res.statusCode, 200);
+  const body = res.rawPayload.toString("utf8");
+  // 带 BOM：PowerShell 5.1 读 UTF-8 无 BOM 会按 CP936 解码，中文乱码且语法报错
+  assert.equal(body.charCodeAt(0), 0xfeff);
+  assert.match(body, /PrismLauncher/);
+  assert.match(body, /-javaagent/);
+  assert.match(body, /\.minecraft/);
+  assert.ok(!body.includes("submit-token"), "公开脚本里不能出现提交令牌");
+});
+
+test("一键接入的 .cmd 必须登录；内容含服务端地址与提交令牌，并指向 .ps1", async () => {
+  const ctx = await makeCtx();
+  const anon = await ctx.app.inject({ method: "GET", url: "/api/agent/setup.cmd" });
+  assert.equal(anon.statusCode, 401);
+
+  const res = await api(ctx, {
+    method: "GET",
+    url: "/api/agent/setup.cmd",
+    headers: { host: "192.168.50.42:38081" },
+  });
+  assert.equal(res.statusCode, 200);
+  const body = res.rawPayload.toString("utf8");
+  assert.ok(body.includes("http://192.168.50.42:38081"), "服务端地址要按请求的 Host 生成");
+  assert.ok(body.includes("submit-token"), "要内嵌提交令牌，小白不用手抄");
+  assert.ok(body.includes("/api/agent/setup.ps1"));
+  assert.match(body, /^@echo off/);
+});

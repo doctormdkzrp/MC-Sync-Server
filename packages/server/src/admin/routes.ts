@@ -16,6 +16,7 @@ import {
   validateRel,
 } from "../config.js";
 import { SyncCore, keyOf } from "../core.js";
+import { setupCmd, setupPs1 } from "../agentSetup.js";
 import { AdminStore, ModType } from "./store.js";
 import {
   KeyStyle,
@@ -52,6 +53,7 @@ const PUBLIC_PATHS = new Set([
   "/api/agent/latest.jar",
   "/api/agent/prelaunch",
   "/api/agent/install",
+  "/api/agent/setup.ps1",
 ]);
 
 function cookieValueFor(token: string): string {
@@ -944,6 +946,13 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
     };
 
     // 这两个是给 bootstrap / 安装脚本用的公开端点
+    // 一键接入的 PowerShell 主体：不含令牌，.cmd 通过参数把令牌传进来
+    scope.get("/api/agent/setup.ps1", async (_request, reply) => {
+      reply.header("Content-Type", "text/plain; charset=utf-8");
+      reply.header("Content-Disposition", 'inline; filename="mcsync-setup.ps1"');
+      return reply.send(setupPs1());
+    });
+
     scope.get("/api/agent/version", async (_request, reply) => {
       const p = agentVersionPayload();
       if (!p) return reply.code(404).send({ error: "还没有发布 agent 包" });
@@ -964,6 +973,16 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
         outdated: latest ? c.agentVersion !== latest.version : false,
       }));
       return { latest, clients };
+    });
+
+    // 一键接入器（.cmd）：内含提交令牌，所以只给已登录的管理台下载
+    scope.get("/api/agent/setup.cmd", async (request: FastifyRequest, reply: FastifyReply) => {
+      const proto = (request.headers["x-forwarded-proto"] as string) || "http";
+      const host = (request.headers["x-forwarded-host"] as string) || request.headers.host || "127.0.0.1:38081";
+      const body = setupCmd({ serverUrl: `${proto}://${host}`, submitToken: core.token });
+      reply.header("Content-Type", "application/octet-stream");
+      reply.header("Content-Disposition", 'attachment; filename="mcsync-setup.cmd"');
+      return reply.send(body);
     });
 
     scope.get("/api/agent/clients", async () => {

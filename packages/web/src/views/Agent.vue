@@ -45,21 +45,38 @@
       </div>
 
       <el-tabs v-model="tab" style="padding: 0 12px 10px">
-        <el-tab-pane label="安装命令" name="install">
+        <el-tab-pane label="一键接入（推荐）" name="install">
           <p class="note" style="margin: 4px 0 8px">
-            在目标机器上按下面的方式执行。脚本会下载 <span class="mono">latest.jar</span>、写好
-            <span class="mono">agent-config.json</span>、再把预启动脚本一起放到实例目录里。
-            它装的是预启动命令这条路：只对齐，不上交，也<b>不会</b>去改
-            <span class="mono">instance.cfg</span> 的 JVM 参数。
+            下载一个安装器，拷到目标机器上<b>双击</b>即可：它自己找 Prism 的整合包实例、弹窗让你选一个，
+            把 agent 和配置装进该实例的 <span class="mono">.minecraft\.mcsync</span>，
+            再把 <span class="mono">-javaagent</span> 写进这个实例的启动参数。<b>不用命令行</b>，也不用改启动器设置。
           </p>
-          <div class="row" style="margin-bottom: 6px">
-            <span class="muted">目标机器上执行：</span>
-            <code class="mono" style="font-size: 12px">{{ runHint }}</code>
-            <span style="flex: 1"></span>
-            <button class="btn sm" @click="copy(scriptText, '安装命令')">复制脚本</button>
-            <button class="btn sm" @click="downloadScript">下载为文件</button>
+          <div class="row" style="margin-bottom: 8px">
+            <button class="btn sm primary" @click="downloadSetup">下载一键接入器（.cmd）</button>
+            <span class="muted">目标机器上要先把 Prism 完全退出；安装器会自己检查。</span>
           </div>
-          <pre class="script-box mono">{{ scriptText || (scriptLoading ? '获取中…' : '（没有拿到脚本内容）') }}</pre>
+          <p class="note" style="margin: 0 0 8px">
+            Windows 若提示「已保护你的电脑」或被杀软拦，点「更多信息 → 仍要运行」。
+            安装器只做三件事：下载 agent、写 <span class="mono">agent-config.json</span>、改
+            <span class="mono">instance.cfg</span>（改前自动备份）。
+          </p>
+
+          <el-collapse>
+            <el-collapse-item name="manual" title="高级：只要脚本、自己装（命令行）">
+              <p class="note">
+                这条路只对齐、不上交，也不会去改 <span class="mono">instance.cfg</span>。
+                下载后放到任意目录，执行时把 <code>-InstanceDir</code> 指到实例里的
+                <span class="mono">.minecraft</span> 目录（这一级里能看到 <span class="mono">mods</span> 文件夹）。
+              </p>
+              <div class="row" style="margin-bottom: 6px">
+                <code class="mono" style="font-size: 12px">{{ runHint }}</code>
+                <span style="flex: 1"></span>
+                <button class="btn sm" @click="copy(scriptText, '安装脚本')">复制脚本</button>
+                <button class="btn sm" @click="downloadScript">下载为文件</button>
+              </div>
+              <pre class="script-box mono">{{ scriptText || (scriptLoading ? '获取中…' : '（没有拿到脚本内容）') }}</pre>
+            </el-collapse-item>
+          </el-collapse>
         </el-tab-pane>
 
         <el-tab-pane label="预启动脚本" name="prelaunch">
@@ -206,9 +223,19 @@ const prelaunchLoading = ref(false)
 
 const runHint = computed(() =>
   os.value === 'windows'
-    ? 'powershell -ExecutionPolicy Bypass -File .\\install-agent.ps1 -InstanceDir "实例目录"'
-    : 'sh install-agent.sh "实例目录"',
+    ? 'powershell -ExecutionPolicy Bypass -File "<下载目录>\\install-agent.ps1" -InstanceDir "<实例目录>\\.minecraft"'
+    : 'sh install-agent.sh "<实例目录>/.minecraft"',
 )
+
+/** 一键接入器：带令牌，必须已登录才能下；用 a[download] 保证浏览器存成文件而不是打开 */
+function downloadSetup(): void {
+  const a = document.createElement('a')
+  a.href = '/api/agent/setup.cmd'
+  a.download = 'mcsync-setup.cmd'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+}
 
 const shortSha = computed(() => {
   const s = latest.value?.sha256 ?? ''
