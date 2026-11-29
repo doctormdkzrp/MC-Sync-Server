@@ -83,17 +83,79 @@ public class SyncSessionTest {
     }
 
     @Test
-    @DisplayName("Recently written union files are skipped for this round")
-    void skipsFilesStillBeingWritten(@TempDir Path instance) throws Exception {
+    @DisplayName("A recently written union file is waited for and then collected, not dropped")
+    void waitsForRecentlyWrittenFileThenCollectsIt(@TempDir Path instance) throws Exception {
         Path union = instance.resolve("journeymap");
         Files.createDirectories(union);
         Path recent = union.resolve("recent.png");
+        // 刚写完、mtime 就是「现在」：老实现 2 秒窗口内直接丢掉，Journeymap 退出时
+        // flush 出来的地图分片/路点正是这样被吞的。新实现等它落定后照常收。
         Files.write(recent, "busy".getBytes(StandardCharsets.UTF_8));
+        Files.setLastModifiedTime(recent,
+            FileTime.fromMillis(System.currentTimeMillis() - 500L));
+        long budget = SyncSession.settleBudgetMillis;
+        long poll = SyncSession.settlePollMillis;
+        SyncSession.settleBudgetMillis = 1_500L;
+        SyncSession.settlePollMillis = 50L;
+        try {
+            SyncSession session = new SyncSession(new AgentConfig(), null, null, instance, "Fgod");
+            session.unionRules.add(rule("journeymap", "union"));
 
-        SyncSession session = new SyncSession(new AgentConfig(), null, null, instance, "Fgod");
-        session.unionRules.add(rule("journeymap", "union"));
+            assertEquals(new TreeSet<>(Set.of("journeymap/recent.png")),
+                names(SyncSession.collectSubmissions(session)));
+            assertTrue(Files.isRegularFile(recent));
+        } finally {
+            SyncSession.settleBudgetMillis = budget;
+            SyncSession.settlePollMillis = poll;
+        }
+    }
 
-        assertTrue(SyncSession.collectSubmissions(session).isEmpty());
+    @Test
+    @DisplayName("A union file that never stops changing is skipped and named in the log")
+    void namesFilesStillBeingWritten(@TempDir Path instance, @TempDir Path logDir) throws Exception {
+        Path union = instance.resolve("journeymap");
+        Files.createDirectories(union);
+        Path busy = union.resolve("busy.png");
+        Files.write(busy, "start".getBytes(StandardCharsets.UTF_8));
+
+        AgentLog log = new AgentLog(logDir.resolve("agent.log"));
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+        byte[] chunk = new byte[64];
+        Thread writer = new Thread(() -> {
+            while (!stop.get()) {
+                try {
+                    Files.write(busy, chunk, java.nio.file.StandardOpenOption.APPEND);
+                    Thread.sleep(10L);
+                } catch (Throwable ignored) {
+                    return;
+                }
+            }
+        }, "busy-writer");
+        writer.setDaemon(true);
+        long budget = SyncSession.settleBudgetMillis;
+        long poll = SyncSession.settlePollMillis;
+        SyncSession.settleBudgetMillis = 300L;
+        SyncSession.settlePollMillis = 50L;
+        writer.start();
+        try {
+            SyncSession session = new SyncSession(new AgentConfig(), log, null, instance, "Fgod");
+            session.unionRules.add(rule("journeymap", "union"));
+
+            assertTrue(SyncSession.collectSubmissions(session).isEmpty(),
+                "还在写的文件本轮不该交上去");
+        } finally {
+            stop.set(true);
+            writer.interrupt();
+            writer.join(2_000L);
+            SyncSession.settleBudgetMillis = budget;
+            SyncSession.settlePollMillis = poll;
+            log.close();
+        }
+
+        String text = new String(Files.readAllBytes(logDir.resolve("agent.log")), StandardCharsets.UTF_8);
+        // 跳过必须点名：老实现只汇总成一行不点名的 DEBUG，出问题时根本查不出是哪几个文件。
+        assertTrue(text.contains("WARN submit skipped (still being written): journeymap/busy.png"),
+            "log should name the busy file, got:\n" + text);
     }
 
     private static Set<String> names(List<TarGzWriter.Entry> entries) {

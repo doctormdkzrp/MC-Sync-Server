@@ -22,11 +22,20 @@ public final class SyncPlanner {
         public final String relPath;
         public final long size;
         public final String sha256;
+        /** 本地文件的 mtime（毫秒）。未知时是 {@link #UNKNOWN_MTIME}，判定「本地更新」时不予采信。 */
+        public final long mtimeMillis;
+
+        static final long UNKNOWN_MTIME = -1L;
 
         public LocalFile(String relPath, long size, String sha256) {
+            this(relPath, size, sha256, UNKNOWN_MTIME);
+        }
+
+        public LocalFile(String relPath, long size, String sha256, long mtimeMillis) {
             this.relPath = relPath;
             this.size = size;
             this.sha256 = sha256;
+            this.mtimeMillis = mtimeMillis;
         }
     }
 
@@ -151,6 +160,25 @@ public final class SyncPlanner {
         String rulePath,
         List<ManifestFile> allFiles,
         List<LocalFile> localFiles) {
+        // 没给 baseline：判不了「本地更新」，保持老口径（冲突一律 server-wins）。
+        return planUnion(rulePath, allFiles, localFiles, null, 0L);
+    }
+
+    /**
+     * 带「本地更新」判定的 union 规划。
+     *
+     * <p>判定只用本地可信证据（上轮 baseline + 本轮启动时间），不引入清单时间戳：
+     * 服务端各机器时钟不一致，靠时间戳判新旧在 2026-10-13 已定过口径 —— 不做。</p>
+     *
+     * @param baseline         上轮同步时服务端拥有的文件（实例相对路径 → sha256）；null 表示不判本地更新
+     * @param startedAtMillis  本轮启动时间；本地 mtime 晚于它说明是本机这局退出时才写的
+     */
+    public static List<ActionEntry> planUnion(
+        String rulePath,
+        List<ManifestFile> allFiles,
+        List<LocalFile> localFiles,
+        Map<String, String> baseline,
+        long startedAtMillis) {
 
         List<ActionEntry> plan = new ArrayList<>();
 
@@ -196,7 +224,14 @@ public final class SyncPlanner {
                 plan.add(ActionEntry.download(key, expected.path, rulePath, "missing", expected.sha256, expected.size));
             } else if (local.sha256 == null || local.sha256.isEmpty()
                 || !local.sha256.equalsIgnoreCase(expected.sha256)) {
-                plan.add(ActionEntry.download(key, expected.path, rulePath, "server-wins", expected.sha256, expected.size));
+                if (isLocalNewer(key, local, baseline, startedAtMillis)) {
+                    // 本地这份是这局刚玩出来的（服务端还没见过，或比本轮启动更新）：
+                    // 保住本地，留给退出时上传，别被服务端的旧版盖掉。
+                    plan.add(ActionEntry.skip(key, "local-newer"));
+                } else {
+                    plan.add(ActionEntry.download(key, expected.path, rulePath, "server-wins",
+                        expected.sha256, expected.size));
+                }
             } else {
                 plan.add(ActionEntry.skip(key, "up-to-date"));
             }
@@ -210,5 +245,22 @@ public final class SyncPlanner {
         }
 
         return plan;
+    }
+
+    /**
+     * 「本地这份比服务端新」的判定：baseline 里没有这条路径（服务端没见过 → 本地新增），
+     * 或者本地 mtime 晚于本轮启动时间（本机上一局退出时才写的）。
+     */
+    private static boolean isLocalNewer(
+        String key, LocalFile local, Map<String, String> baseline, long startedAtMillis) {
+
+        if (baseline == null) {
+            return false;
+        }
+        if (!baseline.containsKey(key)) {
+            return true;
+        }
+        long mtime = local.mtimeMillis;
+        return mtime > 0L && startedAtMillis > 0L && mtime > startedAtMillis;
     }
 }

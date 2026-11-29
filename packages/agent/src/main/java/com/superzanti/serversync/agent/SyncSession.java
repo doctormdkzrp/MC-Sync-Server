@@ -19,7 +19,12 @@ import java.util.Set;
  * owns. An empty baseline (server unreachable) means "upload everything".
  */
 public final class SyncSession {
-    private static final long RECENT_WRITE_MILLIS = 2000L;
+    /** 比这个更「新」的文件算刚写过，可能还在写盘：先别丢，进等待队列。 */
+    static final long RECENT_WRITE_MILLIS = 2000L;
+    /** 等待刚写过的文件落定的总预算；超了还变就直接跳过并点出文件名。 */
+    static long settleBudgetMillis = 3000L;
+    /** 等待期间的重采间隔。 */
+    static long settlePollMillis = 200L;
 
     public final AgentConfig config;
     public final AgentLog log;
@@ -99,8 +104,15 @@ public final class SyncSession {
                 try {
                     long mtime = Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toMillis();
                     if (System.currentTimeMillis() - mtime < RECENT_WRITE_MILLIS) {
-                        skippedRecent++;
-                        continue;
+                        // 刚写过：不再直接丢掉（Journeymap 退出时正是这样把地图分片/路点吞了），
+                        // 等它落定再判一次。超时还在变才算真的没写完。
+                        if (!awaitSettled(file)) {
+                            skippedRecent++;
+                            warn(s.log, "submit skipped (still being written): "
+                                + toPosix(s.instance.relativize(file)));
+                            continue;
+                        }
+                        mtime = Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toMillis();
                     }
                     String rel = toPosix(s.instance.relativize(file));
                     String hash = HashUtil.sha256Hex(file);
@@ -124,11 +136,46 @@ public final class SyncSession {
                 }
             }
             if (skippedRecent > 0 && s.log != null) {
-                s.log.log("DEBUG", "submit scan skipped " + skippedRecent
-                    + " busy file(s) under " + relRoot);
+                s.log.log("DEBUG", "submit scan waited out " + skippedRecent
+                    + " busy file(s) under " + relRoot + " (each named above)");
             }
         }
         return entries;
+    }
+
+    /**
+     * 等一个「刚被写过」的文件落定。
+     *
+     * <p>退出时 Journeymap 仍在 flush 地图分片和路点文件，读到的可能是写了一半的字节。
+     * 这里每 {@link #settlePollMillis} 重取一次 mtime + size，连续两次一致就认为写完；
+     * 到 {@link #settleBudgetMillis} 仍在变则判定「还没写完」，由调用方 WARN 并跳过。</p>
+     *
+     * @return {@code true} 已落定，可以按当前内容算 hash；{@code false} 预算内仍在变
+     */
+    static boolean awaitSettled(Path file) throws Exception {
+        long budget = settleBudgetMillis;
+        if (budget <= 0) {
+            // 关掉等待：老口径。留给极端情况（关机快到了）兜底。
+            return true;
+        }
+        long poll = settlePollMillis <= 0 ? 200L : settlePollMillis;
+        long deadline = System.currentTimeMillis() + budget;
+        long lastMtime = Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toMillis();
+        long lastSize = Files.size(file);
+        while (true) {
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0) {
+                return false;
+            }
+            Thread.sleep(Math.min(poll, remaining));
+            long mtime = Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toMillis();
+            long size = Files.size(file);
+            if (mtime == lastMtime && size == lastSize) {
+                return true;
+            }
+            lastMtime = mtime;
+            lastSize = size;
+        }
     }
 
     static String localRelativePath(DirRule rule) {

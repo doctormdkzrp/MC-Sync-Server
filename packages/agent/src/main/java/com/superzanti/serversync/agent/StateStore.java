@@ -12,7 +12,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Reads and atomically writes the local sync state file.
@@ -29,6 +31,14 @@ public class StateStore {
          * 删不掉就该在玩家还没进游戏时再试一次，而不是等游戏又占了句柄。
          */
         public List<String> pendingDeletes = new ArrayList<>();
+        /**
+         * 上一轮上传失败、还没送出去的 union 文件（实例相对 rel path -> 当时算出的 sha256）。
+         * 退出时断网/超时都会落到这里，下一次启动的阻塞阶段最先补传；补传成功即移除。
+         *
+         * <p>存 hash 不只是为了去重：补传时内容已被玩家改过就说明这份 pending 过期了，
+         * 交给正常提交逻辑按新内容处理，不必硬塞旧内容上去。</p>
+         */
+        public Map<String, String> pendingSubmits = new LinkedHashMap<>();
     }
 
     private final Path file;
@@ -56,6 +66,7 @@ public class StateStore {
             state.downloaded = getInt(root, "downloaded", 0);
             state.deleted = getInt(root, "deleted", 0);
             state.pendingDeletes = getStringList(root, "pendingDeletes");
+            state.pendingSubmits = getStringMap(root, "pendingSubmits");
             return state;
         } catch (Throwable t) {
             log.warn("state read failed: " + t);
@@ -87,6 +98,18 @@ public class StateStore {
                 }
             }
             root.add("pendingDeletes", pending);
+            JsonObject pendingSubmits = new JsonObject();
+            if (state.pendingSubmits != null) {
+                for (Map.Entry<String, String> entry : state.pendingSubmits.entrySet()) {
+                    String path = entry.getKey();
+                    if (path == null || path.isEmpty()) {
+                        continue;
+                    }
+                    String hash = entry.getValue();
+                    pendingSubmits.add(path, hash == null ? "" : hash);
+                }
+            }
+            root.add("pendingSubmits", pendingSubmits);
             String json = root.toString();
 
             Path tmp = file.resolveSibling(file.getFileName().toString() + ".tmp");
@@ -134,6 +157,27 @@ public class StateStore {
                     values.add(text);
                 }
             }
+        }
+        return values;
+    }
+
+    private static Map<String, String> getStringMap(JsonObject object, String name) {
+        Map<String, String> values = new LinkedHashMap<>();
+        JsonValue value = object.get(name);
+        if (value == null || value.isNull() || !value.isObject()) {
+            return values;
+        }
+        for (com.eclipsesource.json.JsonObject.Member member : value.asObject()) {
+            if (member == null || member.getName() == null) {
+                continue;
+            }
+            String key = member.getName();
+            if (key.isEmpty()) {
+                continue;
+            }
+            JsonValue memberValue = member.getValue();
+            String hash = memberValue != null && memberValue.isString() ? memberValue.asString() : "";
+            values.put(key, hash == null ? "" : hash);
         }
         return values;
     }
