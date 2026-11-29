@@ -1203,6 +1203,11 @@ test("一键接入的 .ps1 公开可取、带 BOM、不含提交令牌", async (
   assert.ok(body.includes("$posixJar"), "instance.cfg 里的路径要转成正斜杠");
   // 继承已有配置里的 keepGlobs / accounts —— 丢了会删错文件（2026-11-26 删过 279 个）
   assert.ok(body.includes("if ($carry)"), "要继承已有配置");
+  // JvmArgs / OverrideJavaArgs 必须落在 [General] 段：老实现追加到文件末尾，落进 [UI] 段等于没写
+  assert.ok(body.includes("$generalIdx"), "[General] 段定位");
+  assert.ok(body.includes("$body[$i].Trim() -eq '[General]'"), "[General] 段定位");
+  assert.ok(body.includes("$stray"), "写完要回读校验段归属");
+  assert.ok(!body.includes("$out.Add('JvmArgs=' + $newJvm)\n  [System.IO.File]::WriteAllLines"), "不许再追加到文件末尾");
 });
 
 test("一键接入的 .cmd 必须登录；内容含服务端地址与提交令牌，并指向 .ps1", async () => {

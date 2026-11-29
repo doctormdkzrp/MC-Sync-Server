@@ -346,24 +346,79 @@ if (-not (Test-Path -LiteralPath $target.InstCfg)) {
   Write-Ok ('已备份 ' + (Split-Path $bak -Leaf))
 
   $lines = [System.IO.File]::ReadAllLines($target.InstCfg)
-  $out = New-Object System.Collections.Generic.List[string]
   $jvmOld = $null
+  $body = New-Object System.Collections.Generic.List[string]
   foreach ($ln in $lines) {
-    if ($ln -match '^\\s*OverrideJavaArgs\\s*=') { continue }
-    if ($ln -match '^\\s*JvmArgs\\s*=') { $jvmOld = $ln.Substring($ln.IndexOf('=') + 1); continue }
-    $out.Add($ln)
+    $eq = $ln.IndexOf('=')
+    if ($eq -gt 0) {
+      $key = $ln.Substring(0, $eq).Trim()
+      if ($key -eq 'OverrideJavaArgs') { continue }
+      if ($key -eq 'JvmArgs') { $jvmOld = $ln.Substring($eq + 1); continue }
+    }
+    $body.Add($ln)
   }
+
+  # 取出原有 JVM 参数，剔掉旧的同步器 -javaagent（mcsync / gtnh-sync 任一种写法），其余保留
   $existing = ''
-  if ($jvmOld) { $existing = $jvmOld.Trim() }
-  # 去掉旧的同步器参数：先删带引号的，再删不带引号的；匹配 mcsync / gtnh-sync 任一写法
-  # （历史上有 G:/gtnh-sync/… 的正斜杠写法，也有被 Prism 吃掉反斜杠后的 t nh-sync 残体）
-  $existing = [regex]::Replace($existing, '-javaagent:"[^"]*(mcsync|gtnh-sync)[^"]*"', '').Trim()
-  $existing = [regex]::Replace($existing, '-javaagent:\S*(mcsync|gtnh-sync)\S*', '').Trim()
+  if ($jvmOld) { $existing = $jvmOld.Trim().Trim('"') }
+  if ($existing) {
+    $kept = @()
+    foreach ($tok in $existing.Split(' ')) {
+      $t = $tok.Trim()
+      if (-not $t) { continue }
+      if ($t -like '"-javaagent:*' -or $t -like '-javaagent:*') {
+        if ($t -like '*mcsync*' -or $t -like '*gtnh-sync*') { continue }
+      }
+      $kept += $tok
+    }
+    $existing = ($kept -join ' ').Trim()
+  }
   $newJvm = $agentArg
   if ($existing) { $newJvm = $existing + ' ' + $agentArg }
-  $out.Add('OverrideJavaArgs=true')
-  $out.Add('JvmArgs=' + $newJvm)
+
+  # 这两项必须落在 [General] 段内：Prism 只从 [General] 读 JvmArgs / OverrideJavaArgs。
+  # 老实现把两行追加到文件末尾，末尾是 [UI] 段，等于没写（2026-11-29 用户实测发现）。
+  $generalIdx = -1
+  for ($i = 0; $i -lt $body.Count; $i++) {
+    if ($body[$i].Trim() -eq '[General]') { $generalIdx = $i; break }
+  }
+
+  $out = New-Object System.Collections.Generic.List[string]
+  # 值带空格或 = 时 Prism 自己也用双引号包；照它的格式写，读回来才稳。
+  $jvmLine = 'JvmArgs="' + $newJvm + '"'
+  $payload = [string[]]@('OverrideJavaArgs=true', $jvmLine)
+  if ($generalIdx -ge 0) {
+    for ($i = 0; $i -lt $body.Count; $i++) {
+      $out.Add($body[$i])
+      if ($i -eq $generalIdx) { $out.AddRange($payload) }
+    }
+  } else {
+    $out.Add('[General]')
+    $out.AddRange($payload)
+    $out.Add('')
+    foreach ($ln in $body) { $out.Add($ln) }
+  }
   [System.IO.File]::WriteAllLines($target.InstCfg, $out, (New-Object System.Text.UTF8Encoding($false)))
+
+  # 回读校验：两项必须都在 [General] 段内，且其它段里不许有残留。不成立就报错退出，不装成功。
+  $sec = ''
+  $okJvm = $false
+  $okOv = $false
+  $stray = $false
+  foreach ($ln in [System.IO.File]::ReadAllLines($target.InstCfg)) {
+    $t = $ln.Trim()
+    if ($t.StartsWith('[') -and $t.EndsWith(']')) { $sec = $t.Substring(1, $t.Length - 2); continue }
+    $eq = $ln.IndexOf('=')
+    if ($eq -le 0) { continue }
+    $key = $ln.Substring(0, $eq).Trim()
+    if ($key -eq 'JvmArgs') { if ($sec -eq 'General') { $okJvm = $true } else { $stray = $true } }
+    if ($key -eq 'OverrideJavaArgs') { if ($sec -eq 'General') { $okOv = $true } else { $stray = $true } }
+  }
+  if ((-not $okJvm) -or (-not $okOv) -or $stray) {
+    Write-Err '写入校验失败：JvmArgs / OverrideJavaArgs 没落在 [General] 段'
+    Show-Err ('instance.cfg 写入位置不对，已备份为：' + $NL + $bak + $NL + $NL + '请把这个文件发给维护者。')
+    exit 5
+  }
   if ($existing) { Write-Ok 'instance.cfg 已更新（原有 JVM 参数已保留）' } else { Write-Ok 'instance.cfg 已更新' }
 }
 
