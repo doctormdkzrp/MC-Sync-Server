@@ -69,4 +69,31 @@ public class StateStoreTest {
         assertEquals("mods/locked-one.jar", readBack.pendingDeletes.get(0));
         assertEquals("mods/locked-two.jar", readBack.pendingDeletes.get(1));
     }
+
+    @Test
+    @DisplayName("pendingSubmits survive a round trip with their hashes and drop blank keys")
+    void pendingSubmitsRoundTrip(@TempDir Path dir) {
+        Path file = dir.resolve("state.json");
+        StateStore store = new StateStore(file, new AgentLog(null));
+
+        assertTrue(store.read().pendingSubmits.isEmpty());
+
+        StateStore.State state = new StateStore.State();
+        state.version = 4;
+        state.pendingDeletes.add("mods/locked.jar");
+        state.pendingSubmits.put("journeymap/day/0,0.png", "aaaa1111");
+        state.pendingSubmits.put("journeymap/waypoints/WaypointData.dat", "bbbb2222");
+        state.pendingSubmits.put("", "ignored-blank-key");
+        store.write(state);
+
+        // 同一份文件里两件事都要活着：pendingDeletes 不能被 pendingSubmits 挤掉。
+        StateStore.State readBack = store.read();
+        assertEquals(1, readBack.pendingDeletes.size());
+        assertEquals("mods/locked.jar", readBack.pendingDeletes.get(0));
+        assertEquals(2, readBack.pendingSubmits.size(), "空 key 不该落盘");
+        assertEquals("aaaa1111", readBack.pendingSubmits.get("journeymap/day/0,0.png"));
+        assertEquals("bbbb2222", readBack.pendingSubmits.get("journeymap/waypoints/WaypointData.dat"));
+        assertFalse(readBack.pendingSubmits.containsKey(""));
+        assertFalse(Files.exists(dir.resolve("state.json.tmp")));
+    }
 }

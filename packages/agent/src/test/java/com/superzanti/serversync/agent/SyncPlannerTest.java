@@ -6,7 +6,9 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -227,5 +229,63 @@ public class SyncPlannerTest {
         List<ManifestFile> expected = Collections.singletonList(other);
         List<ActionEntry> plan = SyncPlanner.planUnion("journeymap", expected, new ArrayList<>());
         assertTrue(plan.isEmpty(), "expected no actions, got " + plan);
+    }
+
+    private static SyncPlanner.LocalFile localAt(String path, long size, String sha, long mtime) {
+        return new SyncPlanner.LocalFile(path, size, sha, mtime);
+    }
+
+    @Test
+    @DisplayName("Union: a file the server has never seen is kept locally instead of downloaded over")
+    void unionLocalNewPathKept() {
+        // 服务端有 a.png，本地另画了一张同名的 —— 不，这里是最常见的那种：本地新画的图
+        // 在服务端清单里已经有了同路径但 hash 不同、baseline 里又没有这条（服务端没见过
+        // 本地这个版本）。老实现直接 server-wins 覆盖，把玩家刚画的地图抹掉。
+        List<ManifestFile> expected = Collections.singletonList(
+            unionFile("profiles/Fgod/journeymap/a.png", "journeymap/a.png", "bbbb", "client"));
+        List<SyncPlanner.LocalFile> local = Collections.singletonList(
+            localAt("journeymap/a.png", 10, "aaaa", System.currentTimeMillis()));
+        Map<String, String> baseline = new LinkedHashMap<>();
+        baseline.put("journeymap/other.png", "cccc");
+
+        ActionEntry entry = only(
+            SyncPlanner.planUnion("journeymap", expected, local, baseline, System.currentTimeMillis()));
+        assertEquals(EAction.SKIP, entry.action, "local copy must not be overwritten");
+        assertEquals("local-newer", entry.reason);
+        assertEquals("journeymap/a.png", entry.path);
+    }
+
+    @Test
+    @DisplayName("Union: a locally edited file written after this round started is kept")
+    void unionLocalEditedThisRoundKept() {
+        List<ManifestFile> expected = Collections.singletonList(
+            unionFile("profiles/Fgod/journeymap/a.png", "journeymap/a.png", "bbbb", "client"));
+        long startedAt = System.currentTimeMillis() - 60_000L;
+        List<SyncPlanner.LocalFile> local = Collections.singletonList(
+            localAt("journeymap/a.png", 10, "aaaa", startedAt + 30_000L));
+        Map<String, String> baseline = new LinkedHashMap<>();
+        baseline.put("journeymap/a.png", "bbbb");
+
+        ActionEntry entry = only(SyncPlanner.planUnion("journeymap", expected, local, baseline, startedAt));
+        assertEquals(EAction.SKIP, entry.action);
+        assertEquals("local-newer", entry.reason);
+    }
+
+    @Test
+    @DisplayName("Union: a stale local copy still loses to the server")
+    void unionStaleLocalStillServerWins() {
+        // 本地这份是本轮开始之前就有的（不是本机这局写的），hash 又跟服务端不同：
+        // 服务端更新，照旧覆盖。新增的 local-newer 不能把这条老口径吃掉。
+        List<ManifestFile> expected = Collections.singletonList(
+            unionFile("profiles/Fgod/journeymap/a.png", "journeymap/a.png", "bbbb", "client"));
+        long startedAt = System.currentTimeMillis();
+        List<SyncPlanner.LocalFile> local = Collections.singletonList(
+            localAt("journeymap/a.png", 10, "aaaa", startedAt - 30_000L));
+        Map<String, String> baseline = new LinkedHashMap<>();
+        baseline.put("journeymap/a.png", "bbbb");
+
+        ActionEntry entry = only(SyncPlanner.planUnion("journeymap", expected, local, baseline, startedAt));
+        assertEquals(EAction.DOWNLOAD, entry.action);
+        assertEquals("server-wins", entry.reason);
     }
 }

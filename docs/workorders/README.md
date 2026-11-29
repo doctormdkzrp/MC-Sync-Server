@@ -13,6 +13,7 @@
 | 3 | `WO-02-服务端自有文件收进库.md` | WO-03 的 `bumpVersion` | 服务端 + 前端 |
 | 4 | `WO-04-agent-mods阻塞与fail-closed.md` | 无（独立，可并行） | agent（Gradle） |
 | 5 | `WO-05-清单缓存失效.md` | WO-03（同一个 `bumpVersion`） | 服务端 |
+| 7 | `WO-07-union退出上传与本地较新保护.md` | 无（独立） | agent（Gradle） |
 
 ## 全局硬约束
 

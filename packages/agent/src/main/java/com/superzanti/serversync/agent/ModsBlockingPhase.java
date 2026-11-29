@@ -80,6 +80,12 @@ public final class ModsBlockingPhase {
         }
 
         try {
+            // (0) 上一轮退出时上传失败的 union 文件，和 pendingDeletes 同一优先级最先补传：
+            //     此刻玩家还没进游戏，欠的账先还。失败只 WARN 并保留，不拦启动。
+            if (prep.session != null) {
+                Submitter.retryPending(prep.session, prep.state, prep.stateStore, log);
+            }
+
             // (1) 上一轮没删掉的文件最先重试。此刻游戏还没起，句柄最可能已经释放了。
             List<String> pending = prep.state.pendingDeletes == null
                 ? new ArrayList<>() : new ArrayList<>(prep.state.pendingDeletes);

@@ -207,6 +207,12 @@ public class SyncAgent {
 
         int unionPlanned = 0;
         int unionSkipped = 0;
+        int unionUpToDate = 0;
+        int unionLocalOnly = 0;
+        int unionLocalNewer = 0;
+        List<String> keptLocalCopies = new ArrayList<>();
+        // union 规划要看「服务端这轮拥有什么」才能判本地是否更新，先把 baseline 从清单填好。
+        recordBaseline(current, manifest, log);
         for (DirRule rule : manifest.dirs) {
             if (rule == null || !rule.isUnion() || !"union".equalsIgnoreCase(rule.mode)) {
                 continue;
@@ -218,11 +224,22 @@ public class SyncAgent {
             }
             Path dirRoot = resolveLocal(instance, localName);
             List<SyncPlanner.LocalFile> localFiles = listLocalFiles(instance, dirRoot, true, log);
-            List<ActionEntry> plan = SyncPlanner.planUnion(rule.path, manifest.files, localFiles);
+            List<ActionEntry> plan = SyncPlanner.planUnion(
+                rule.path, manifest.files, localFiles, current.baseline, current.startedAtMillis);
             unionPlanned += plan.size();
             for (ActionEntry entry : plan) {
-                if (entry.action == EAction.SKIP) {
-                    unionSkipped++;
+                if (entry.action != EAction.SKIP) {
+                    continue;
+                }
+                unionSkipped++;
+                String reason = entry.reason == null ? "" : entry.reason;
+                if ("local-only".equals(reason)) {
+                    unionLocalOnly++;
+                } else if ("local-newer".equals(reason)) {
+                    unionLocalNewer++;
+                    keptLocalCopies.add(entry.path);
+                } else {
+                    unionUpToDate++;
                 }
             }
             runner.execute(plan);
@@ -230,9 +247,13 @@ public class SyncAgent {
                 break;
             }
         }
-        // The exit submitter compares against what the server owns, so take the
-        // baseline straight from the manifest (used by Submitter on shutdown).
-        recordBaseline(current, manifest, log);
+        // 保住了本地副本就点名，最多 10 条：这是正常行为，用 INFO 不用 WARN。
+        for (int i = 0; i < keptLocalCopies.size() && i < 10; i++) {
+            log.info("union kept local copy (server copy older): " + keptLocalCopies.get(i));
+        }
+        if (keptLocalCopies.size() > 10) {
+            log.info("... and " + (keptLocalCopies.size() - 10) + " more");
+        }
         int unionDownloaded = runner.getDownloaded() - authoritativeDownloaded;
         int unionFailed = runner.getFailed() - authoritativeFailed;
 
@@ -256,10 +277,12 @@ public class SyncAgent {
 
         log.info(String.format(
             "sync done: version=%d profile=%s mode=%s authoritative(planned=%d downloaded=%d deleted=%d failed=%d)"
-                + " union(rules=%d planned=%d skipped=%d downloaded=%d failed=%d)",
+                + " union(rules=%d planned=%d skipped=%d skipped(up-to-date)=%d skipped(local-only)=%d"
+                + " skipped(local-newer)=%d downloaded=%d failed=%d)",
             manifest.version, profile, full ? "full" : "quick",
             authoritativePlanned, authoritativeDownloaded, authoritativeDeleted, authoritativeFailed,
-            current.unionRules.size(), unionPlanned, unionSkipped, unionDownloaded, unionFailed));
+            current.unionRules.size(), unionPlanned, unionSkipped,
+            unionUpToDate, unionLocalOnly, unionLocalNewer, unionDownloaded, unionFailed));
         System.out.println("[gtnh-sync-agent] version=" + manifest.version
             + " profile=" + profile
             + " downloaded=" + runner.getDownloaded()
@@ -627,6 +650,12 @@ public class SyncAgent {
             try {
                 String rel = instance.relativize(file).toString().replace(File.separatorChar, '/');
                 long size = Files.size(file);
+                long mtime = SyncPlanner.LocalFile.UNKNOWN_MTIME;
+                try {
+                    mtime = Files.getLastModifiedTime(file, java.nio.file.LinkOption.NOFOLLOW_LINKS).toMillis();
+                } catch (Throwable t) {
+                    mtime = SyncPlanner.LocalFile.UNKNOWN_MTIME;
+                }
                 String hash = null;
                 if (withHash) {
                     try {
@@ -635,7 +664,7 @@ public class SyncAgent {
                         hash = null;
                     }
                 }
-                out.add(new SyncPlanner.LocalFile(rel, size, hash));
+                out.add(new SyncPlanner.LocalFile(rel, size, hash, mtime));
             } catch (Throwable t) {
                 log.warn("failed to inspect local file " + file + ": " + t);
             }
