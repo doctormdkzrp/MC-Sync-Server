@@ -32,6 +32,7 @@ import {
 import { PACK_PRESETS, findPreset } from "./presets.js";
 import { readJarMeta, nameFromFile } from "./jarmeta.js";
 import { McInstance } from "./mcinstance.js";
+import { applyInbound, scanInbound } from "./inbound.js";
 import { installScript, prelaunchScript } from "../templates.js";
 import { clientIpOf, requestPathname, safeEqual } from "../netutil.js";
 
@@ -797,6 +798,8 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
         content?: string;
         contentBase64?: string;
         note?: string;
+        /** 保存后顺手推到服务端实例（一步到位，省得再去找「同步到服务端」） */
+        push?: boolean;
       };
       const rel = normalizeRel(body.path ?? "");
       if (!rel || !inConfigDirs(rel)) return reply.code(400).send({ error: "只允许改 config 目录" });
@@ -813,7 +816,18 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       if (buf.length > TEXT_EDIT_MAX) return reply.code(413).send({ error: "内容太大（上限 2 MB）" });
       const { history } = store.writeRepoFile(rel, buf, body.note ?? "在线编辑前留档", "admin");
       core.bumpVersion("config-edit");
-      return { ok: true, historyId: history?.id ?? null };
+
+      // 顺手推送：只在这一份文件上做，不跑整个目录的 plan——那会把别的待改项一起推了。
+      // 推失败不算保存失败：库已经改好了，只是还没落到服务端，把原因原样带回去让人决定。
+      let pushed: { ok: boolean; message: string } | undefined;
+      if (body.push === true) {
+        try {
+          pushed = instance.pushOne(rel);
+        } catch (e: any) {
+          pushed = { ok: false, message: String(e?.message ?? e) };
+        }
+      }
+      return { ok: true, historyId: history?.id ?? null, pushed };
     });
 
     // ---- 回收站 ----
@@ -893,6 +907,29 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
     });
 
     scope.get("/api/sync/preview", async () => instance.plan());
+
+    // 「实例上有、库里没有 / 不一样」的配置：用户在游戏里改过的东西从这里收进库。
+    // 旧版本没有任何反方向的入口，用户在游戏里调完参数只能记住、再去面板手工改一遍。
+    scope.get("/api/sync/inbound", async () => {
+      const plan = instance.plan();
+      return scanInbound(instance, store, plan);
+    });
+
+    scope.post("/api/sync/inbound/apply", async (request, reply) => {
+      const body = (request.body ?? {}) as { paths?: unknown };
+      const paths = body.paths;
+      if (!Array.isArray(paths) || paths.length === 0) {
+        return reply.code(400).send({ error: "paths 必须是非空数组" });
+      }
+      if (paths.some((p) => typeof p !== "string")) {
+        return reply.code(400).send({ error: "paths 里必须都是字符串" });
+      }
+      const plan = instance.plan();
+      const r = applyInbound(instance, store, paths as string[], plan);
+      if (r.written.length > 0) core.bumpVersion("inbound");
+      if (!r.ok) return reply.code(400).send(r);
+      return { ...r, version: core.version };
+    });
 
     // WO-02：把服务端实例自有的文件收进权威库。
     // 只接受当前 plan() 里出现在 skippedRemoves 的路径，别的一律 400——

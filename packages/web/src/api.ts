@@ -9,6 +9,8 @@ import type {
   DirEntry,
   DirRule,
   HistoryItem,
+  InboundApplyResult,
+  InboundScan,
   InstanceStatus,
   ModItem,
   Overview,
@@ -168,8 +170,12 @@ export const api = {
   configTree: (path?: string) =>
     get<{ path: string; entries: ConfigTreeEntry[] }>(`/config/tree${qs({ path })}`),
   configFile: (path: string) => get<ConfigFile>(`/config/file?path=${q(path)}`),
-  saveConfigFile: (path: string, content: string, note?: string) =>
-    put<{ ok: boolean; historyId: string }>('/config/file', { path, content, note }),
+  saveConfigFile: (path: string, content: string, push = false) =>
+    put<{ ok: boolean; historyId: string; pushed?: { ok: boolean; message: string } }>('/config/file', {
+      path,
+      content,
+      push,
+    }),
 
   // —— Config 同步策略：全服统一 / 每人一份 / 按项合并 ——
   configStrategy: () => get<StrategyState>('/config/strategy'),
@@ -198,6 +204,10 @@ export const api = {
   // —— 清单刷新 / 同步 / 实例 ——
   manifestRefresh: () => post<{ ok: boolean; version: number }>('/manifest/refresh'),
   syncPreview: () => get<SyncPreview>('/sync/preview'),
+  /** 实例上有、库里没有或不一样的配置（用户在游戏里改过的东西） */
+  syncInbound: () => get<InboundScan>('/sync/inbound'),
+  /** 把选中的候选写回权威库 */
+  syncInboundApply: (paths: string[]) => post<InboundApplyResult & { version?: number }>('/sync/inbound/apply', { paths }),
   // 未配置实例时后端返回非 200 + {ok:false,message}，失败时还有 failed 列表——
   // 这些信息都在 body 里，比状态码有用，所以这一条不走 request()。
   syncApply: async (): Promise<SyncApplyResult> => {

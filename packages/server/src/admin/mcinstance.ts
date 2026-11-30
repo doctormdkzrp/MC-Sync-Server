@@ -4,6 +4,7 @@ import * as path from "node:path";
 
 import { DirRule, McsConfig, ServerConfig, normPosix, resolveWithin } from "../config.js";
 import { AdminStore } from "./store.js";
+import { CompareResult, compareContent } from "./semantic.js";
 
 export type { McsConfig };
 
@@ -31,6 +32,31 @@ export interface DirDiff {
   removesBlocked?: string;
   /** 为什么不同步 */
   note?: string;
+  /**
+   * 「字节不同、意思一样」的文件：模组重写造成的换行/注释/浮点写法差异。
+   * 这些不该出现在 updates 里——旧版本会把它们全算成「要覆盖 N 个文件」。
+   */
+  cosmetic: CosmeticItem[];
+  /** cosmetic 的条数（= cosmetic.length，拍平后前端直接用） */
+  cosmeticCount: number;
+  /**
+   * 内部用：真差异的逐项明细，key 是目录内的相对路径。
+   * 不进 JSON（Map 序列化会变空对象），plan() 里拍成 updateDetails 后就删掉。
+   */
+  updateChanges?: Map<string, UpdateDetail>;
+}
+
+/** 一份「看着不一样、其实一样」的文件，附带一句原因。 */
+export interface CosmeticItem {
+  path: string;
+  reason: string;
+}
+
+/** 一条真正的配置项差异（前端展开「覆盖 3 个文件」时能看到到底改了什么）。 */
+export interface UpdateDetail {
+  path: string;
+  changes: Array<{ key: string; before: string | null; after: string | null }>;
+  reasons: string[];
 }
 
 export interface SyncPlan {
@@ -39,14 +65,18 @@ export interface SyncPlan {
   instanceRoot: string;
   dirs: DirDiff[];
   /** 汇总，前端直接显示 */
-  totals: { adds: number; updates: number; removes: number; unchanged: number };
+  totals: { adds: number; updates: number; removes: number; unchanged: number; cosmetic: number };
   /** 拍平后的路径清单，方便直接列出「到底动哪些文件」 */
   adds: string[];
   updates: string[];
   removes: string[];
+  /** 真的会改内容的那些文件，逐条带上「哪个配置项从什么变成什么」 */
+  updateDetails: UpdateDetail[];
   /** 只会覆盖、不会新增/删除的项（config 那类规则会进这里） */
   skippedAdds: string[];
   skippedRemoves: string[];
+  /** 字节不同但语义相同的文件（不会推）。前端默认折叠成一行。 */
+  cosmetic: CosmeticItem[];
 }
 
 export interface ApplyResult {
@@ -157,6 +187,41 @@ function backupDirOf(dataDir: string): string {
   return d;
 }
 
+/**
+ * config 类目录的判定器：眼睛看见一样、字节不一样的文件不该出现在「覆盖」清单里。
+ *
+ * GTNH 的模组每次启动都会重写自己的 cfg/json：换 LF、重排注释、
+ * 把 0.03 打成 0.029999999999999999。旧逻辑逐字节比，于是点一次「同步」
+ * 就报「覆盖 91 个文件」，其中真被谁改过的可能一个没有。
+ *
+ * 只有 config 系列的目录走语义比较。mods / resourcepacks 是二进制资产，
+ * 必须逐字节一致——同一个 mod 的两个版本差一个字节也是两个 mod。
+ */
+function semanticFor(relDir: string): boolean {
+  const top = relDir.split("/")[0]?.toLowerCase() ?? "";
+  return top === "config";
+}
+
+/** 语义比较的结果缓存：同一份内容问两遍不用再解析一次。 */
+const semanticCache = new Map<string, CompareResult>();
+
+function compareWithCache(src: string, dst: string): CompareResult {
+  const ks = fileSig(src);
+  const kd = fileSig(dst);
+  const key = `${ks}>${kd}`;
+  const hit = semanticCache.get(key);
+  if (hit) return hit;
+  const r = compareContent(fs.readFileSync(src), fs.readFileSync(dst), path.basename(src));
+  if (semanticCache.size > 4000) semanticCache.clear();
+  semanticCache.set(key, r);
+  return r;
+}
+
+function fileSig(p: string): string {
+  const st = fs.statSync(p);
+  return `${path.resolve(p)}|${st.size}|${Math.floor(st.mtimeMs)}`;
+}
+
 export class McInstance {
   constructor(
     private cfg: ServerConfig,
@@ -236,11 +301,36 @@ export class McInstance {
       unchanged: 0,
       skippedAdds: [],
       skippedRemoves: [],
+      cosmetic: [],
+      cosmeticCount: 0,
+      updateChanges: new Map(),
     };
     if (!target) {
       out.note = "没有配置服务端实例路径";
       return out;
     }
+
+    // 这个目录要不要用「看意思」的方式比：只有 config 系列要。
+    // mods / resourcepacks 是二进制资产，差一个字节就是两个不同的文件。
+    const smart = semanticFor(relDir);
+
+    /**
+     * 两份内容不一致时，判断该记成「覆盖」还是「只是写法不同」。
+     *
+     * 返回 true = 语义不同，调用方把它推进 updates；
+     * 返回 false = 语义相同，已经记进 cosmetic。
+     */
+    const isRealChange = (rel: string, src: string, dst: string): boolean => {
+      if (!smart) return true;
+      const c = compareWithCache(src, dst);
+      if (c.kind === "diff") {
+        const bag = (out.updateChanges ??= new Map());
+        bag.set(rel, { path: rel, reasons: c.reasons, changes: c.changes });
+        return true;
+      }
+      out.cosmetic.push({ path: rel, reason: c.reasons[0] ?? "内容相同，只是写法不同" });
+      return false;
+    };
 
     const srcAbs = resolveWithin(this.store.repoRoot, relDir);
     if (srcAbs === null) {
@@ -254,8 +344,9 @@ export class McInstance {
       if (!fs.existsSync(dst)) {
         if (rule.syncAdds === false) out.skippedAdds.push(relDir);
         else out.adds.push(relDir);
-      } else if (!sameFile(srcAbs, dst)) out.updates.push(relDir);
-      else out.unchanged++;
+      } else if (!sameFile(srcAbs, dst)) {
+        if (isRealChange(relDir, srcAbs, dst)) out.updates.push(relDir);
+      } else out.unchanged++;
       out.target = dst;
       return out;
     }
@@ -281,8 +372,9 @@ export class McInstance {
         continue;
       }
       if (!exists) out.adds.push(rel);
-      else if (!sameFile(src, dst)) out.updates.push(rel);
-      else out.unchanged++;
+      else if (!sameFile(src, dst)) {
+        if (isRealChange(rel, src, dst)) out.updates.push(rel);
+      } else out.unchanged++;
     }
 
     if (fs.existsSync(target)) {
@@ -304,28 +396,41 @@ export class McInstance {
     out.adds.sort();
     out.updates.sort();
     out.removes.sort();
+    out.cosmetic.sort((a, b) => (a.path < b.path ? -1 : 1));
+    out.cosmeticCount = out.cosmetic.length;
     return out;
   }
 
   plan(): SyncPlan {
     const dirs = this.configured ? this.syncableRules().map((r) => this.diffRule(r)) : [];
-    const totals = { adds: 0, updates: 0, removes: 0, unchanged: 0 };
+    const totals = { adds: 0, updates: 0, removes: 0, unchanged: 0, cosmetic: 0 };
     const adds: string[] = [];
     const updates: string[] = [];
     const removes: string[] = [];
     const skippedAdds: string[] = [];
     const skippedRemoves: string[] = [];
+    const cosmetic: CosmeticItem[] = [];
+    const updateDetails: UpdateDetail[] = [];
     const tag = (d: DirDiff, rel: string): string => (rel ? `${d.path}/${rel}` : d.path);
     for (const d of dirs) {
       totals.adds += d.adds.length;
       totals.updates += d.updates.length;
       totals.removes += d.removes.length;
       totals.unchanged += d.unchanged;
+      totals.cosmetic += d.cosmeticCount;
       adds.push(...d.adds.map((r) => tag(d, r)));
       updates.push(...d.updates.map((r) => tag(d, r)));
       removes.push(...d.removes.map((r) => tag(d, r)));
       skippedAdds.push(...d.skippedAdds.map((r) => tag(d, r)));
       skippedRemoves.push(...d.skippedRemoves.map((r) => tag(d, r)));
+      for (const c of d.cosmetic) cosmetic.push({ path: tag(d, c.path), reason: c.reason });
+      // updateChanges 存的是条内相对路径，这里补上目录前缀
+      for (const rel of d.updates) {
+        const det = d.updateChanges?.get(rel);
+        if (det) updateDetails.push({ ...det, path: tag(d, rel) });
+      }
+      // Map 序列化成 {} 会把前端带沟里，别让它出现在响应里
+      delete d.updateChanges;
     }
     return {
       configured: this.configured,
@@ -335,8 +440,10 @@ export class McInstance {
       adds,
       updates,
       removes,
+      updateDetails,
       skippedAdds,
       skippedRemoves,
+      cosmetic,
     };
   }
 
@@ -542,6 +649,66 @@ export class McInstance {
       }
     }
     return out;
+  }
+
+  /**
+   * 只推一个文件（在线编辑后的「顺手推送」用）。
+   *
+   * 走整条 plan() 会把别的待改项一起推下去——用户只改了这一个文件，却让别的东西变了，
+   * 那是另一类事故。这里只按规则找到这条路径对应的目标位置，单文件比一次、拷一次。
+   *
+   * 找不到对应规则、或者目标目录没配置，就老实说「没推进去」，不要假装成功。
+   */
+  pushOne(relPath: string): { ok: boolean; message: string } {
+    if (!this.configured) return { ok: false, message: "没配置服务端实例路径，文件只存进了库" };
+    const rel = normPosix(relPath);
+    if (!rel) return { ok: false, message: "路径非法" };
+
+    // 找覆盖这条路径的规则（最长的那个前缀赢，避免 config 和 config/xxx 同时命中）
+    const rule = this.syncableRules()
+      .filter((r) => rel === normPosix(r.path) || rel.startsWith(`${normPosix(r.path)}/`))
+      .sort((a, b) => normPosix(b.path).length - normPosix(a.path).length)[0];
+    if (!rule) return { ok: false, message: "这条路径不在任何一条同步规则里，没有目标位置" };
+
+    const ruleRoot = normPosix(rule.path);
+    const inner = rel === ruleRoot ? "" : rel.slice(ruleRoot.length + 1);
+    const srcAbs = resolveWithin(this.store.repoRoot, rel);
+    const target = this.targetFor(ruleRoot);
+    if (srcAbs === null || !fs.existsSync(srcAbs) || !fs.statSync(srcAbs).isFile()) {
+      return { ok: false, message: "库里找不到这个文件" };
+    }
+    if (!target) return { ok: false, message: "这条规则没有对应的实例目录" };
+
+    // 单文件规则（rule.path 本身就是文件）与目录规则分开算目标
+    const isSingleFileRule = !inner;
+    const dst = isSingleFileRule ? target : path.join(target, ...inner.split("/"));
+    if (!fs.existsSync(dst)) {
+      // 目标没有这个文件：按「只覆盖、不新增」的口径不该凭空造出来
+      if (rule.syncAdds === false) {
+        return { ok: false, message: "服务端实例上没有这个文件，按「只覆盖不新增」的口径不会新建" };
+      }
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      copyKeepTime(srcAbs, dst);
+      return { ok: true, message: "服务端原来没这个文件，已新增一份" };
+    }
+
+    if (sameFile(srcAbs, dst)) return { ok: true, message: "服务端那份已经和库里一致，没有改动" };
+    // 覆盖前留一份，和服务端同步用同一套备份目录
+    const bk = backupDirOf(this.store.dataDir);
+    const stamp = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
+    const dstBk = path.join(bk, `push1-${stamp}`, ...inner.split("/"));
+    try {
+      fs.mkdirSync(path.dirname(dstBk), { recursive: true });
+      fs.copyFileSync(dst, dstBk);
+    } catch {
+      /* 备份失败就不推：宁可不动，也不要覆盖掉没法恢复的东西 */
+      return { ok: false, message: "备份服务端那份旧文件失败，这次没有覆盖" };
+    }
+    copyKeepTime(srcAbs, dst);
+    return {
+      ok: true,
+      message: rel.toLowerCase().endsWith(".cfg") || rel.toLowerCase().endsWith(".json") ? "已推到服务端，重启实例后生效" : "已推到服务端",
+    };
   }
 
   // ---- MCSManager ----

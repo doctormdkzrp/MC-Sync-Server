@@ -257,6 +257,29 @@ export interface DirDiff {
   /** 非空 = 这些 skippedRemoves 是被「非 mods 目录不许删」的硬规则拦下来的 */
   removesBlocked?: string
   note?: string
+  /** 字节不同、意思一样（模组重写造成的换行/注释/浮点写法差异），不会推 */
+  cosmetic: CosmeticItem[]
+  cosmeticCount: number
+}
+
+/** 一份「看着不一样、其实一样」的文件 */
+export interface CosmeticItem {
+  path: string
+  reason: string
+}
+
+/** 一条真正的配置项差异 */
+export interface ValueChange {
+  key: string
+  before: string | null
+  after: string | null
+}
+
+/** 一份真的要覆盖的文件，附「改了哪几项」 */
+export interface UpdateDetail {
+  path: string
+  changes: ValueChange[]
+  reasons: string[]
 }
 
 export interface SyncPreview {
@@ -265,14 +288,45 @@ export interface SyncPreview {
   /** 服务端实例根目录（未配置时为空串） */
   instanceRoot: string
   dirs: DirDiff[]
-  totals: { adds: number; updates: number; removes: number; unchanged: number }
+  totals: { adds: number; updates: number; removes: number; unchanged: number; cosmetic: number }
   /** 拍平后的路径清单（服务端直接返回，前端省略重新拼） */
   adds: string[]
   updates: string[]
   removes: string[]
+  /** 真差异的逐项明细，和 updates 一一对应 */
+  updateDetails: UpdateDetail[]
   skippedAdds: string[]
   /** 服务端实例自有的 N 项：不同步、不删除。可以逐条「收进库」 */
   skippedRemoves: string[]
+  /** 字节不同但语义相同，不会推 */
+  cosmetic: CosmeticItem[]
+}
+
+/** 一条「实例上有、与库里不同」的配置，可以整份收进库 */
+export interface InboundCandidate {
+  path: string
+  /** 逐项改动：before = 库里现在的值，after = 实例上的值（也就是要收进去的值） */
+  changes: ValueChange[]
+  reasons: string[]
+  size: number
+  mtime: string
+  /** false = 实例新增、库里压根没有这个文件 */
+  inRepo: boolean
+}
+
+export interface InboundScan {
+  candidates: InboundCandidate[]
+  /** 扫了多少个文件 */
+  scanned: number
+  elapsedMs: number
+  /** 扫了哪几个目录 */
+  dirs: string[]
+}
+
+export interface InboundApplyResult {
+  ok: boolean
+  written: string[]
+  failed: Array<{ path: string; error: string }>
 }
 
 /** 「收进库」的结果（WO-02） */

@@ -183,3 +183,33 @@ ul.plain li { padding: 4px 0; border-bottom: 1px dashed #eef1f4; }
 .adopt-item .mono { word-break: break-all; }
 .adopt-item .btn { flex: 0 0 auto; }
 
+
+/* —— 同步预览：真差异的逐项明细 —— */
+.diff-block {
+  border: 1px solid #ffe0b2;
+  border-radius: 6px;
+  background: #fffbf3;
+  padding: 8px 10px;
+  margin-top: 8px;
+}
+.diff-file { margin-top: 8px; }
+.diff-name { font-size: 12px; color: #92400e; word-break: break-all; }
+.diff-changes { margin: 4px 0 0 14px; }
+.diff-row { display: flex; align-items: baseline; gap: 6px; font-size: 12px; padding: 1px 0; flex-wrap: wrap; }
+.diff-key { color: #475569; }
+.diff-from { color: #b91c1c; text-decoration: line-through; }
+.diff-arrow { color: #94a3b8; }
+.diff-to { color: #15803d; font-weight: 600; }
+.cosmetic-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.btn.ghost { background: transparent; border: 1px solid #d7dde3; color: #64748b; }
+
+/* —— 游戏里改过的配置（实例 → 库）—— */
+.inb-item {
+  border: 1px solid #e3e7eb;
+  border-radius: 6px;
+  background: #fbfcfd;
+  padding: 8px 10px;
+  margin-top: 8px;
+}
+.inb-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
+.inb-head .mono { word-break: break-all; }

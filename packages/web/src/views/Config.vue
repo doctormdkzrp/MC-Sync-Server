@@ -7,6 +7,12 @@
           <span class="muted">{{ headHint }}</span>
           <span style="flex: 1"></span>
           <button class="btn sm" @click="openStrategyAll">同步方式</button>
+          <button class="btn sm" :disabled="inb.busy" @click="openInbound">
+            {{ inb.busy ? '扫描中…' : '游戏里改过的' }}
+            <span v-if="inb.scan && inb.scan.candidates.length" class="pill amber" style="margin-left: 4px">
+              {{ inb.scan.candidates.length }}
+            </span>
+          </button>
           <button class="btn sm" :disabled="rootLoading" @click="reload">{{ rootLoading ? '加载中…' : '刷新' }}</button>
         </div>
         <div class="tree">
@@ -56,6 +62,14 @@
           <button class="btn sm" :disabled="!active || readOnly || !dirty || saving" @click="save">
             {{ saving ? '保存中…' : '保存' }}
           </button>
+          <button
+            class="btn sm primary"
+            :disabled="!active || readOnly || !dirty || saving"
+            title="存进权威库，并立刻推到这个服务端实例（省得再去点「同步到 MC 服务端」）"
+            @click="save(true)"
+          >
+            {{ saving ? '处理中…' : '保存并推到服务端' }}
+          </button>
           <button class="btn sm" :disabled="!active || !dirty" @click="discard">放弃改动</button>
           <button v-if="active" class="btn sm" @click="openHistory">历史</button>
         </div>
@@ -87,6 +101,61 @@
     </p>
   </section>
 
+  <!-- ============ 游戏里改过的配置：收进权威库 ============ -->
+  <el-dialog v-model="inb.visible" title="游戏里改过的配置 —— 收进权威库" width="760px">
+    <div v-if="inb.busy" class="note">正在扫服务端实例的 config…（1.7 万个文件，大约三秒）</div>
+    <template v-else-if="inb.scan">
+      <p class="note" style="margin-top: 0">
+        扫了 <b>{{ inb.scan.scanned }}</b> 个文件，用时 {{ inb.scan.elapsedMs }} 毫秒。
+        下面这些是<b>实例上跟库里不一样、而且不是模组重写格式</b>的那些 —— 你在游戏里调过的参数就在这儿。
+      </p>
+
+      <div v-if="!inb.scan.candidates.length" class="ok">
+        没有发现差异。实例上的 config 跟权威库一致（模组重写的换行/注释不算差异）。
+      </div>
+
+      <template v-else>
+        <div class="warn">
+          勾中的会<b>整份覆盖库里那份</b>（旧版本自动留历史，能一键还原）。
+          收进库之后，所有客户端下次启动都会拿到这个值。
+        </div>
+
+        <div v-for="c in inb.scan.candidates" :key="c.path" class="inb-item">
+          <label class="inb-head">
+            <input v-model="inb.selected" type="checkbox" :value="c.path" />
+            <span class="mono">{{ c.path }}</span>
+            <span class="pill" :class="c.inRepo ? 'amber' : 'blue'">
+              {{ c.inRepo ? `${c.changes.length} 项不同` : '库里没有这个文件' }}
+            </span>
+            <span class="muted">{{ fmtBytes(c.size) }}</span>
+          </label>
+          <div v-if="c.changes.length" class="diff-changes">
+            <div v-for="ch in c.changes" :key="`${c.path}-${ch.key}`" class="diff-row">
+              <span class="mono diff-key">{{ ch.key }}</span>
+              <span class="diff-from">{{ ch.before === null ? '（库里没有）' : ch.before }}</span>
+              <span class="diff-arrow">→</span>
+              <span class="diff-to">{{ ch.after === null ? '（删掉）' : ch.after }}</span>
+            </div>
+          </div>
+          <div v-else class="note">{{ c.reasons.join(' / ') }}</div>
+        </div>
+      </template>
+    </template>
+    <div v-else-if="inb.error" class="warn">{{ inb.error }}</div>
+
+    <template #footer>
+      <button class="btn" @click="inb.visible = false">关闭</button>
+      <button class="btn" :disabled="inb.busy" @click="rescanInbound">重扫</button>
+      <button
+        class="btn primary"
+        :disabled="inb.busy || !inb.scan || !inb.selected.length"
+        @click="applyInbound"
+      >
+        {{ inb.applying ? '收进库中…' : `收进库（${inb.selected.length}）` }}
+      </button>
+    </template>
+  </el-dialog>
+
   <HistoryDialog v-model:visible="history.visible" :path="history.path" @restored="onRestored" />
   <StrategyDialog
     v-model:visible="strategyDlg.visible"
@@ -110,7 +179,7 @@ import { confirmBox, fail, ok, toMessage } from '../ui'
 import CodeEditor from '../components/CodeEditor.vue'
 import HistoryDialog from '../components/HistoryDialog.vue'
 import StrategyDialog from '../components/StrategyDialog.vue'
-import type { ConfigTreeEntry, KeyStyle, StrategyMode, TimeLike } from '../types'
+import type { ConfigTreeEntry, InboundScan, KeyStyle, StrategyMode, TimeLike } from '../types'
 
 interface Row {
   key: string
@@ -265,14 +334,21 @@ async function openFile(path: string): Promise<void> {
   }
 }
 
-async function save(): Promise<void> {
+async function save(push = false): Promise<void> {
   flushEditor() // 把编辑器里还没抛上来的最后几个字先同步过来
   if (!active.value || readOnly.value || !dirty.value) return
   saving.value = true
   try {
-    const res = await api.saveConfigFile(active.value, content.value)
+    const res = await api.saveConfigFile(active.value, content.value, push)
     original.value = content.value
-    ok(`已保存：旧版自动留档${res.historyId ? `（历史 ${res.historyId}）` : ''}`)
+    const hist = res.historyId ? `（历史 ${res.historyId}）` : ''
+    if (push && res.pushed) {
+      // 推失败不等于保存失败：库里已经改好了，只是还没落到服务端，要把原因说清楚
+      if (res.pushed.ok) ok(`已存进库并推到服务端：${res.pushed.message}${hist}`)
+      else warn(`已存进库，但没推到服务端：${res.pushed.message}${hist}`)
+    } else {
+      ok(`已保存：旧版自动留档${hist}`)
+    }
     try {
       const f = await api.configFile(active.value)
       meta.size = f.size
@@ -292,6 +368,63 @@ async function discard(): Promise<void> {
   if (!dirty.value) return
   if (!(await confirmBox('放弃改动，恢复到最后保存的样子？', '放弃改动', '放弃'))) return
   content.value = original.value
+}
+
+// ---- 游戏里改过的配置（实例 → 库）----
+const inb = reactive<{
+  visible: boolean
+  busy: boolean
+  applying: boolean
+  error: string
+  scan: InboundScan | null
+  selected: string[]
+}>({ visible: false, busy: false, applying: false, error: '', scan: null, selected: [] })
+
+async function scanInbound(): Promise<void> {
+  inb.busy = true
+  inb.error = ''
+  try {
+    const r = await api.syncInbound()
+    inb.scan = r
+    // 默认全不勾：整份覆盖库是有代价的动作，得由人挑
+    inb.selected = []
+  } catch (e) {
+    inb.scan = null
+    inb.error = toMessage(e)
+  } finally {
+    inb.busy = false
+  }
+}
+
+async function openInbound(): Promise<void> {
+  inb.visible = true
+  if (!inb.scan) await scanInbound()
+}
+
+async function rescanInbound(): Promise<void> {
+  await scanInbound()
+}
+
+async function applyInbound(): Promise<void> {
+  if (!inb.selected.length) return
+  inb.applying = true
+  try {
+    const r = await api.syncInboundApply(inb.selected)
+    if (!r.ok) {
+      fail(`收进库没完成：${r.failed.map((f) => `${f.path}（${f.error}）`).join('、')}`)
+    } else {
+      ok(`已收进库 ${r.written.length} 份${typeof r.version === 'number' ? `（版本 ${r.version}）` : ''}`)
+    }
+    inb.visible = false
+    inb.scan = null
+    // 收完库变了，正在编辑的文件要从头读一遍
+    if (active.value) await openFile(active.value)
+    await refreshOverview()
+  } catch (e) {
+    fail(toMessage(e))
+  } finally {
+    inb.applying = false
+  }
 }
 
 const history = reactive({ visible: false, path: '' })

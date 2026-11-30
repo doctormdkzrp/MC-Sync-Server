@@ -147,8 +147,16 @@
 
       <template v-else-if="sync.preview && sync.preview.configured">
         <div class="ok">
-          刚算过一遍：<b>新增 {{ sync.preview.totals.adds }}</b>、<b>覆盖 {{ sync.preview.totals.updates }}</b>、<b>删除
-            {{ sync.preview.totals.removes }}</b>、不动 {{ sync.preview.totals.unchanged }}。
+          刚算过一遍：<b>新增 {{ sync.preview.totals.adds }}</b>、<b
+            >要覆盖 {{ sync.preview.totals.updates }}</b
+          >、<b>删除 {{ sync.preview.totals.removes }}</b>、不动 {{ sync.preview.totals.unchanged }}。
+          <template v-if="sync.preview.totals.cosmetic">
+            <br />
+            <span class="muted">
+              另有 {{ sync.preview.totals.cosmetic }} 个文件只是被模组重写了格式（换行 / 注释 / 小数写法），
+              内容没变，<b>不会动</b>。
+            </span>
+          </template>
         </div>
         <p class="note" style="margin: 8px 0 0">
           目标实例：<span class="mono">{{ sync.preview.instanceRoot || '—' }}</span>
@@ -166,12 +174,52 @@
           <div v-if="d.note" class="note">{{ d.note }}</div>
           <ul class="plain">
             <li v-for="f in d.adds" :key="`a-${f}`" class="mono">＋ {{ f }}</li>
-            <li v-for="f in d.updates" :key="`u-${f}`" class="mono">↻ {{ f }}</li>
             <li v-for="f in d.removes" :key="`r-${f}`" class="mono">－ {{ f }}</li>
             <li v-if="!d.adds.length && !d.updates.length && !d.removes.length">（无变化）</li>
           </ul>
+
+          <!-- 真差异：不报文件名，直接给「哪个配置项从几改成几」 -->
+          <div v-if="d.updates.length" class="field diff-block">
+            <label class="adopt-head" @click="toggleDiff(d.path)">
+              <span class="adopt-caret">{{ isDiffOpen(d.path) ? '▾' : '▸' }}</span>
+              要覆盖 {{ d.updates.length }} 个文件 —— 点开看改了哪几项
+            </label>
+            <div v-if="isDiffOpen(d.path)">
+              <div v-for="u in detailsOf(d.path)" :key="u.path" class="diff-file">
+                <div class="mono diff-name">{{ u.path }}</div>
+                <div v-if="u.changes.length" class="diff-changes">
+                  <div v-for="ch in u.changes" :key="`${u.path}-${ch.key}`" class="diff-row">
+                    <span class="mono diff-key">{{ ch.key }}</span>
+                    <span class="diff-from">{{ ch.before === null ? '（原来没有）' : ch.before }}</span>
+                    <span class="diff-arrow">→</span>
+                    <span class="diff-to">{{ ch.after === null ? '（删掉）' : ch.after }}</span>
+                  </div>
+                </div>
+                <div v-else class="note">{{ u.reasons.join(' / ') }}</div>
+              </div>
+              <div v-if="!detailsOf(d.path).length" class="note">
+                这几份是二进制或没法逐项解析的格式，只能整份覆盖。
+              </div>
+            </div>
+          </div>
+
           <div v-if="d.skippedAdds.length" class="note">
             不推实例上没有的 {{ d.skippedAdds.length }} 个（这些位置实例上本来就没有，按规则只覆盖不新增）
+          </div>
+
+          <!-- 看着不一样、其实一样：默认收成一行，不占地方 -->
+          <div v-if="d.cosmeticCount" class="note cosmetic-line">
+            <span class="muted">
+              {{ d.cosmeticCount }} 个文件被模组重写过格式（换行 / 注释 / 小数写法），内容一致，不动。
+            </span>
+            <button class="btn sm ghost" @click="toggleCosmetic(d.path)">
+              {{ isCosmeticOpen(d.path) ? '收起' : '看看是哪几个' }}
+            </button>
+            <ul v-if="isCosmeticOpen(d.path)" class="plain" style="margin-top: 6px">
+              <li v-for="c in cosmeticOf(d.path)" :key="c.path" class="mono muted">
+                ~ {{ c.path }} —— {{ c.reason }}
+              </li>
+            </ul>
           </div>
 
           <!-- WO-02：服务端自有的文件，收进库才能成为权威内容 -->
@@ -251,7 +299,7 @@ import { refreshOverview } from '../store'
 import { MOD_TYPE_OPTIONS, fmtBytes, fmtTime, typeMeta } from '../format'
 import { confirmBox, fail, ok, toMessage, warn } from '../ui'
 import HistoryDialog from '../components/HistoryDialog.vue'
-import type { DirDiff, ModItem, ModType, SyncPreview } from '../types'
+import type { CosmeticItem, DirDiff, ModItem, ModType, SyncPreview, UpdateDetail } from '../types'
 
 const mods = ref<ModItem[]>([])
 const loading = ref(false)
@@ -551,6 +599,40 @@ const adopt = reactive({
   busy: false,
   open: {} as Record<string, boolean>,
 })
+
+/** 真差异明细：默认展开（这是用户最想看的东西），可以收起 */
+const diffOpen = reactive<Record<string, boolean>>({})
+const cosmeticOpen = reactive<Record<string, boolean>>({})
+
+function isDiffOpen(path: string): boolean {
+  return diffOpen[path] !== false
+}
+
+function toggleDiff(path: string): void {
+  diffOpen[path] = !isDiffOpen(path)
+}
+
+function isCosmeticOpen(path: string): boolean {
+  return cosmeticOpen[path] === true
+}
+
+function toggleCosmetic(path: string): void {
+  cosmeticOpen[path] = !isCosmeticOpen(path)
+}
+
+/** 某条目录规则里「真要覆盖」的那些文件及其改动明细。 */
+function detailsOf(dirPath: string): UpdateDetail[] {
+  const p = sync.preview
+  if (!p) return []
+  return (p.updateDetails || []).filter((u) => u.path === dirPath || u.path.startsWith(`${dirPath}/`))
+}
+
+/** 某条目录规则里「看着不一样、其实一样」的那些文件。 */
+function cosmeticOf(dirPath: string): CosmeticItem[] {
+  const p = sync.preview
+  if (!p) return []
+  return (p.cosmetic || []).filter((c) => c.path === dirPath || c.path.startsWith(`${dirPath}/`))
+}
 
 function isAdoptOpen(path: string): boolean {
   return adopt.open[path] === true
