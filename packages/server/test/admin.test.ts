@@ -1208,6 +1208,12 @@ test("一键接入的 .ps1 公开可取、带 BOM、不含提交令牌", async (
   assert.ok(body.includes("$body[$i].Trim() -eq '[General]'"), "[General] 段定位");
   assert.ok(body.includes("$stray"), "写完要回读校验段归属");
   assert.ok(!body.includes("$out.Add('JvmArgs=' + $newJvm)\n  [System.IO.File]::WriteAllLines"), "不许再追加到文件末尾");
+  // 自更新壳：脚本必须自己装壳并指向壳，否则每台新机器都要手工换 jar
+  assert.ok(body.includes("gtnh-sync-bootstrap.jar"), "要装自更新壳");
+  assert.ok(body.includes("$bootB64 = @'"), "壳要以内嵌 base64 提供（服务端没有壳的下载端点）");
+  assert.ok(body.includes("$bootOk"), "壳写完要校验");
+  assert.ok(/if \(\$posixBoot -match/.test(body), "-javaagent 默认指向壳");
+  assert.ok(body.includes("回退为直接挂 agent"), "壳失败要回退到裸 agent");
 });
 
 test("一键接入的 .cmd 必须登录；内容含服务端地址与提交令牌，并指向 .ps1", async () => {

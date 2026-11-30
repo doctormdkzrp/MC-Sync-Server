@@ -249,12 +249,14 @@ Write-Host ('      ' + $target.McDir) -ForegroundColor DarkGray
 $agentDir = Join-Path $target.McDir '.mcsync'
 $jarPath = Join-Path $agentDir 'gtnh-sync-agent.jar'
 $cfgPath = Join-Path $agentDir 'agent-config.json'
+$bootPath = Join-Path $agentDir 'gtnh-sync-bootstrap.jar'
 # instance.cfg 里的路径**一律用正斜杠**：Prism 的 INI 读反斜杠会把 \X 当成转义吃掉
 # （2026-11-26 实测：写成反斜杠后 Prism 重写时会变成 E:rismLaunchernstances…，游戏起不来）
 $posixJar = $jarPath -replace '\\\\', '/'
+$posixBoot = $bootPath -replace '\\\\', '/'
 $posixCfg = $cfgPath -replace '\\\\', '/'
-$agentArg = '-javaagent:' + $posixJar + '=' + $posixCfg
-if ($posixJar -match '\\s') { $agentArg = '-javaagent:"' + $posixJar + '=' + $posixCfg + '"' }
+$agentArg = '-javaagent:' + $posixBoot + '=' + $posixCfg
+if ($posixBoot -match '\\s') { $agentArg = '-javaagent:"' + $posixBoot + '=' + $posixCfg + '"' }
 
 # 已有的配置要继承：keepGlobs / ignoreGlobs / accounts / fullCheck 这些是人手工调过的，
 # 用默认值覆盖会直接导致客户端把该留的文件当多余删掉（2026-11-26 就这么删了 279 个文件）。
@@ -296,6 +298,102 @@ try {
   exit 4
 }
 Write-Ok ('已下载 ' + (Get-Item -LiteralPath $jarPath).Length + ' 字节')
+
+# 自更新壳：从内嵌 base64 释放（服务端不提供壳的下载端点），校验长度与 sha256。
+Write-Step '安装自更新壳'
+$bootB64 = @'
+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
+'@
+$bootOk = $false
+try {
+  $bootBytes = [Convert]::FromBase64String(($bootB64 -replace '\\s', ''))
+  [System.IO.File]::WriteAllBytes($bootPath, $bootBytes)
+  $bootLen = (Get-Item -LiteralPath $bootPath).Length
+  $bootSha = (Get-FileHash -LiteralPath $bootPath -Algorithm SHA256).Hash.ToLower()
+  if (($bootLen -eq 6172) -and ($bootSha -eq '677b6280fa7a96c555905a265fdf4b8d5a35193c7955af6fda78022e975b3915')) {
+    $bootOk = $true
+    Write-Ok ('自更新壳已就位（' + $bootLen + ' 字节），以后换版本自动生效')
+  } else {
+    Write-Warn2 ('壳校验不符（' + $bootLen + ' 字节），回退为直接挂 agent')
+  }
+} catch {
+  Write-Warn2 ('壳写入失败：' + $_.Exception.Message + '，回退为直接挂 agent')
+}
+if (-not $bootOk) {
+  Remove-Item -LiteralPath $bootPath -Force -ErrorAction SilentlyContinue
+  # 回退：指向 agent 本体，功能照常，只是以后升级要手工换 jar
+  $agentArg = '-javaagent:' + $posixJar + '=' + $posixCfg
+  if ($posixJar -match '\\s') { $agentArg = '-javaagent:"' + $posixJar + '=' + $posixCfg + '"' }
+}
+
 
 Write-Step '写配置'
 $cfg = [ordered]@{
