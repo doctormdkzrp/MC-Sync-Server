@@ -275,11 +275,20 @@ export interface ValueChange {
   after: string | null
 }
 
-/** 一份真的要覆盖的文件，附「改了哪几项」 */
+/** 一份真的要覆盖的文件，附「改了哪几项」与键级影响 */
 export interface UpdateDetail {
   path: string
   changes: ValueChange[]
   reasons: string[]
+  /** 整份覆盖时按「键」算的后果 */
+  impact: {
+    /** 实例有、库里没有：推下去会从服务端删掉 */
+    removedKeys: number
+    /** 库里有、实例没有：推下去会补到服务端 */
+    addedKeys: number
+    /** 两侧都有但值不同：推下去会改写 */
+    changedKeys: number
+  }
 }
 
 export interface SyncPreview {
@@ -288,7 +297,17 @@ export interface SyncPreview {
   /** 服务端实例根目录（未配置时为空串） */
   instanceRoot: string
   dirs: DirDiff[]
-  totals: { adds: number; updates: number; removes: number; unchanged: number; cosmetic: number }
+  totals: {
+    adds: number
+    updates: number
+    removes: number
+    unchanged: number
+    cosmetic: number
+    /** 键级影响合计：这次推送会从服务端抹掉 / 补上 / 改写多少配置项 */
+    removedKeys: number
+    addedKeys: number
+    changedKeys: number
+  }
   /** 拍平后的路径清单（服务端直接返回，前端省略重新拼） */
   adds: string[]
   updates: string[]

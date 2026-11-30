@@ -57,6 +57,20 @@ export interface UpdateDetail {
   path: string;
   changes: Array<{ key: string; before: string | null; after: string | null }>;
   reasons: string[];
+  /**
+   * 推下去会发生什么，按「键」算而不是按文件算。
+   *
+   * 这三个数字是用户真正需要看的东西：整份文件覆盖时，库里缺的键会从实例上消失。
+   * 旧版本只报「覆盖 N 个文件」，用户根本不知道一次推送会在服务端配置里抹掉 673 个键。
+   */
+  impact: {
+    /** 实例有、库里没有的键数：推下去会从实例上删掉 */
+    removedKeys: number;
+    /** 库里有、实例没有的键数：推下去会往实例上加 */
+    addedKeys: number;
+    /** 两侧都有但值不同的键数：推下去会改写 */
+    changedKeys: number;
+  };
 }
 
 export interface SyncPlan {
@@ -65,7 +79,17 @@ export interface SyncPlan {
   instanceRoot: string;
   dirs: DirDiff[];
   /** 汇总，前端直接显示 */
-  totals: { adds: number; updates: number; removes: number; unchanged: number; cosmetic: number };
+  totals: {
+    adds: number;
+    updates: number;
+    removes: number;
+    unchanged: number;
+    cosmetic: number;
+    /** 键级影响合计：这次推送会从服务端抹掉 / 补上 / 改写多少配置项 */
+    removedKeys: number;
+    addedKeys: number;
+    changedKeys: number;
+  };
   /** 拍平后的路径清单，方便直接列出「到底动哪些文件」 */
   adds: string[];
   updates: string[];
@@ -325,7 +349,16 @@ export class McInstance {
       const c = compareWithCache(src, dst);
       if (c.kind === "diff") {
         const bag = (out.updateChanges ??= new Map());
-        bag.set(rel, { path: rel, reasons: c.reasons, changes: c.changes });
+        // 键级影响：按「实例那份会被整份覆盖」来算
+        const removedKeys = c.changes.filter((x) => x.after === null).length;
+        const addedKeys = c.changes.filter((x) => x.before === null).length;
+        const changedKeys = c.changes.filter((x) => x.before !== null && x.after !== null).length;
+        bag.set(rel, {
+          path: rel,
+          reasons: c.reasons,
+          changes: c.changes,
+          impact: { removedKeys, addedKeys, changedKeys },
+        });
         return true;
       }
       out.cosmetic.push({ path: rel, reason: c.reasons[0] ?? "内容相同，只是写法不同" });
@@ -403,7 +436,16 @@ export class McInstance {
 
   plan(): SyncPlan {
     const dirs = this.configured ? this.syncableRules().map((r) => this.diffRule(r)) : [];
-    const totals = { adds: 0, updates: 0, removes: 0, unchanged: 0, cosmetic: 0 };
+    const totals = {
+      adds: 0,
+      updates: 0,
+      removes: 0,
+      unchanged: 0,
+      cosmetic: 0,
+      removedKeys: 0,
+      addedKeys: 0,
+      changedKeys: 0,
+    };
     const adds: string[] = [];
     const updates: string[] = [];
     const removes: string[] = [];
@@ -427,7 +469,11 @@ export class McInstance {
       // updateChanges 存的是条内相对路径，这里补上目录前缀
       for (const rel of d.updates) {
         const det = d.updateChanges?.get(rel);
-        if (det) updateDetails.push({ ...det, path: tag(d, rel) });
+        if (!det) continue;
+        updateDetails.push({ ...det, path: tag(d, rel) });
+        totals.removedKeys += det.impact.removedKeys;
+        totals.addedKeys += det.impact.addedKeys;
+        totals.changedKeys += det.impact.changedKeys;
       }
       // Map 序列化成 {} 会把前端带沟里，别让它出现在响应里
       delete d.updateChanges;

@@ -78,8 +78,39 @@ function valEq(a: string, b: string): boolean {
   const ta = a.trim();
   const tb = b.trim();
   if (ta === tb) return true;
-  // true/false/ON/OFF 这类不同写法不归一，只归数字
+  // 布尔与 0/1 是同义写法（Forge 里 false 有时被写成 0）。
+  // 注意：只认 0↔false、1↔true；`2` 与 `true` 不等价——
+  // TinkersConstruct 的 Connected Textures 就有 0/1/2 三档，把 2 当 true 会把真差异吃掉。
+  if (boolNumEq(ta, tb)) return true;
   return numEq(ta, tb);
+}
+
+/** 只处理布尔与 0/1 的对应关系；其余交给 numEq。 */
+function boolNumEq(a: string, b: string): boolean {
+  const asBool = (s: string): boolean | null => {
+    const t = s.toLowerCase();
+    if (t === "true" || t === "yes" || t === "on") return true;
+    if (t === "false" || t === "no" || t === "off") return false;
+    return null;
+  };
+  const asBit = (s: string): boolean | null => {
+    const t = s.trim();
+    if (t === "1") return true;
+    if (t === "0") return false;
+    return null;
+  };
+  const ba = asBool(a);
+  const bb = asBool(b);
+  if (ba !== null && bb !== null) return ba === bb;
+  if (ba !== null) {
+    const n = asBit(b);
+    return n !== null && n === ba;
+  }
+  if (bb !== null) {
+    const n = asBit(a);
+    return n !== null && n === bb;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------- Forge cfg
@@ -129,7 +160,10 @@ export function parseForgeCfg(text: string): CfgParse {
     if (line.startsWith("#") || line.startsWith("~")) continue;
 
     // 段开始：`name {` / `"name" {`
-    const sec = /^"(.*)"\s*\{\s*$/.exec(line) ?? /^([^<>=\s][^<>]*?)\s*\{\s*$/.exec(line);
+    // 注意：不能把 `B:"Use fixed..."=true` 这种键值行当成段——它以 `B:` 开头。
+    const sec = line.startsWith("[BISD]:")
+      ? null
+      : (/^"(.*)"\s*\{\s*$/.exec(line) ?? /^([^<>=\s][^<>]*?)\s*\{\s*$/.exec(line));
     if (sec) {
       stack.push(sec[1]);
       continue;
@@ -140,16 +174,23 @@ export function parseForgeCfg(text: string): CfgParse {
     }
 
     // 列表：`S:key <`
-    const listOpen = /^([BISD]):(\S+)\s*<\s*$/.exec(line);
+    // 列表：`S:key <`。键名可能带引号（`S:"some name" <`），引号是语法不是名字的一部分。
+    const listOpen = /^([BISD]):(?:"(.*)"|(\S+?))\s*<\s*$/.exec(line);
     if (listOpen) {
-      inList = { key: [...stack, listOpen[2]].join("."), items: [] };
+      const name = listOpen[2] !== undefined ? listOpen[2] : listOpen[3];
+      inList = { key: [...stack, name].join("."), items: [] };
       hits++;
       continue;
     }
 
-    const kv = /^([BISD]):(\S+?)\s*=\s*(.*)$/.exec(line);
+    // 键值：`B:key=value`。键名带引号是 Forge 的合法写法
+    // （`B:"Use fixed biome lists for new worlds"=true`），
+    // 旧正则用 \S+? 会把引号里的空格截断，导致整行被当注释丢掉、
+    // 两侧键名错位——面板上就显示成「A 的注释 → B 的值」这种鬼话。
+    const kv = /^([BISD]):(?:"(.*)"|([^=\s][^=]*?))\s*=\s*(.*)$/.exec(line);
     if (kv) {
-      map.set([...stack, kv[2]].join("."), kv[3]);
+      const name = kv[2] !== undefined ? kv[2] : kv[3];
+      map.set([...stack, name].join("."), kv[4]);
       hits++;
     }
   }

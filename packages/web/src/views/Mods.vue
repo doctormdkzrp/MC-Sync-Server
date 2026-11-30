@@ -158,6 +158,26 @@
             </span>
           </template>
         </div>
+
+        <!-- 键级影响：这是最该看的东西。整份覆盖会把库里缺的键从服务端抹掉 -->
+        <div v-if="sync.preview.totals.removedKeys" class="danger-box">
+          <div class="danger-head">
+            ⚠ 这次推送会从服务端配置里<b>删掉 {{ sync.preview.totals.removedKeys }} 个配置项</b>
+          </div>
+          <div class="note" style="margin: 4px 0 0">
+            原因是权威库里没有这些键（库是从整合包铺的，而服务端跑起来后模组会自己补默认键）。
+            整份文件覆盖 = 库里有什么就是什么，库里缺的键会消失。
+            <br />
+            <span v-if="sync.preview.totals.addedKeys">
+              另外会补上 {{ sync.preview.totals.addedKeys }} 个键、改写
+              {{ sync.preview.totals.changedKeys }} 个值。
+            </span>
+            <span v-else>
+              另外会改写 {{ sync.preview.totals.changedKeys }} 个值。
+            </span>
+            服务端那份旧文件在覆盖前会整份备份到 <span class="mono">mcs-backup/</span>，能找回。
+          </div>
+        </div>
         <p class="note" style="margin: 8px 0 0">
           目标实例：<span class="mono">{{ sync.preview.instanceRoot || '—' }}</span>
         </p>
@@ -186,7 +206,12 @@
             </label>
             <div v-if="isDiffOpen(d.path)">
               <div v-for="u in detailsOf(d.path)" :key="u.path" class="diff-file">
-                <div class="mono diff-name">{{ u.path }}</div>
+                <div class="mono diff-name">
+                  {{ u.path }}
+                  <span v-if="u.impact.removedKeys" class="pill red">删 {{ u.impact.removedKeys }} 键</span>
+                  <span v-if="u.impact.addedKeys" class="pill blue">补 {{ u.impact.addedKeys }} 键</span>
+                  <span v-if="u.impact.changedKeys" class="pill amber">改 {{ u.impact.changedKeys }} 值</span>
+                </div>
                 <div v-if="u.changes.length" class="diff-changes">
                   <div v-for="ch in u.changes" :key="`${u.path}-${ch.key}`" class="diff-row">
                     <span class="mono diff-key">{{ ch.key }}</span>

@@ -274,3 +274,32 @@ test("pushOne：不在任何同步规则里的路径 → 拒绝", () => {
   assert.equal(r.ok, false);
   assert.match(r.message, /同步规则/);
 });
+
+test("parseForgeCfg：带引号的键名不能把引号里的空格截断", () => {
+  // E3 上真碰到的写法：B:"Use fixed biome lists for new worlds"=true
+  const p = parseForgeCfg('general {\n    B:"Use fixed biome lists for new worlds"=true\n    B:plain=false\n}\n');
+  assert.equal(p.hits, 2);
+  assert.equal(p.map.get("general.Use fixed biome lists for new worlds"), "true");
+  assert.equal(p.map.get("general.plain"), "false");
+});
+
+test("parseForgeCfg：带引号的键值行不能被当成段开头", () => {
+  const p = parseForgeCfg('outer {\n    B:"a b"=1\n    B:c=2\n}\n');
+  // 若误判成段，stack 会多一层，后面的 B:c 就落错位置
+  assert.equal(p.map.get("outer.c"), "2");
+});
+
+test("cfg：引号键名的值变了要报出正确键名", () => {
+  const a = Buffer.from('general {\n    B:"Use fixed lists"=true\n}\n');
+  const b = Buffer.from('general {\n    B:"Use fixed lists"=false\n}\n');
+  const r = compareContent(a, b, "RWG.cfg");
+  assert.equal(r.kind, "diff");
+  assert.deepEqual(r.changes, [
+    { key: "general.Use fixed lists", before: "false", after: "true" },
+  ]);
+});
+
+test("parseForgeCfg：带引号的列表键名", () => {
+  const p = parseForgeCfg('s {\n    S:"my list" <\n        a\n    >\n}\n');
+  assert.equal(p.map.get("s.my list"), "a");
+});
