@@ -53,6 +53,12 @@ public final class CliArgs {
     public boolean json;
     /** {@code --max-seconds}：覆盖配置里的 maxSeconds（prelaunch 用 180）。 */
     public Integer maxSeconds;
+    /** {@code --log-file}：本次同步日志的落地路径；null 表示用实例目录下的默认位置。 */
+    public String logFile;
+    /** {@code --summary-file}：摘要文件路径；null 表示用实例目录下的默认位置。 */
+    public String summaryFile;
+    /** {@code --no-gui}：不要弹窗，失败原因只写 stderr（给脚本与无人值守用）。 */
+    public boolean noGui;
     /** init 专用：直接给值，不给就交互/用默认。 */
     public String serverUrl;
     public String instancePath;
@@ -132,6 +138,21 @@ public final class CliArgs {
                     if (inlineValue == null) {
                         index++;
                     }
+                    break;
+                case "--log-file":
+                    out.logFile = valueOf(argv, index, inlineValue, name, out);
+                    if (inlineValue == null) {
+                        index++;
+                    }
+                    break;
+                case "--summary-file":
+                    out.summaryFile = valueOf(argv, index, inlineValue, name, out);
+                    if (inlineValue == null) {
+                        index++;
+                    }
+                    break;
+                case "--no-gui":
+                    out.noGui = inlineValue == null || parseBoolean(inlineValue, name, out);
                     break;
                 case "--server-url":
                     out.serverUrl = valueOf(argv, index, inlineValue, name, out);
@@ -259,13 +280,18 @@ public final class CliArgs {
             "  --json               输出机器可读 JSON",
             "",
             "sync 追加选项:",
+            "  --instance <目录>    实例目录（.minecraft），默认取配置文件里的 instancePath",
             "  --max-seconds <秒>   本次同步的时间上限，prelaunch 脚本传 180",
+            "  --log-file <路径>    本次日志，默认 <实例>/.mcsync/logs/sync-<时间戳>.log",
+            "  --summary-file <路径> 摘要文件，默认 <实例>/.mcsync/last-sync.txt",
+            "  --no-gui             失败时不弹窗，原因只写 stderr",
             "",
             "init 追加选项:",
             "  --server-url <url>   --instance <实例目录>   --token <token>",
             "  --profile <档案>     --pack <整合包>         --force",
             "  --loader <加载器>    forge / fabric / neoforge / vanilla（默认 forge）",
             "",
-            "退出码: 0 成功 / 1 有失败项 / 2 配置或参数错误 / 3 服务端不可达");
+            "退出码: 0 成功 / 1 有失败项 / 2 配置或参数错误 / 3 服务端不可达",
+            "        sync 专用: 3 有 mod 删不掉 / 4 连不上服务端 / 5 下载或校验失败 / 6 服务端版本落后");
     }
 }
