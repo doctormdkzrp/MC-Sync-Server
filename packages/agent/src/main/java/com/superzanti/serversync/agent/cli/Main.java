@@ -7,6 +7,9 @@ import com.superzanti.serversync.agent.RunLogger;
 import com.superzanti.serversync.agent.SyncAgent;
 import com.superzanti.serversync.agent.SyncReport;
 import com.superzanti.serversync.agent.SyncResult;
+import com.superzanti.serversync.agent.ui.GuiSupport;
+import com.superzanti.serversync.agent.ui.SyncDialog;
+import com.superzanti.serversync.agent.ui.SyncDialogModel;
 
 import java.io.PrintStream;
 import java.nio.file.Files;
@@ -194,11 +197,81 @@ public final class Main {
      * 启动器能判读的退出码（3 mods 删不掉 / 4 连不上 / 5 下载或校验失败 / 6 服务端版本落后）。</p>
      */
     private int sync(CliArgs args) {
+        SyncRun first = runSyncAttempt(args);
+        if (first.exitCode() == SyncResult.OK) {
+            first.close();
+            return SyncResult.OK;
+        }
+        SyncRun[] current = {first};
+        SyncDialogModel model = SyncDialogModel.of(first.exitCode(), first.result, first.report, first.config);
+        // WO-11：Windows 上失败时弹窗给玩家选「重试 / 继续启动 / 退出」；
+        // 无界面时把同样内容写 stderr，行为等同「退出」。
+        if (GuiSupport.canShowDialog(args.noGui)) {
+            try {
+                return SyncDialog.show(model, () -> {
+                    current[0].close();
+                    // 重试 = 再跑一次完整同步，默认带上「先上传上次的个人数据」。
+                    args.uploadPending = true;
+                    current[0] = runSyncAttempt(args);
+                    return SyncDialogModel.of(current[0].exitCode(), current[0].result,
+                        current[0].report, current[0].config);
+                });
+            } finally {
+                current[0].close();
+            }
+        }
+        GuiSupport.printFallback(System.err, model);
+        first.close();
+        return first.exitCode();
+    }
+
+    /** 一次同步尝试的产物：结果、报告、退出码、以及需要关闭的两个日志。 */
+    private static final class SyncRun implements AutoCloseable {
+
+        final int exitCode;
+        final SyncResult result;
+        final SyncReport report;
+        final AgentConfig config;
+        private final RunLogger runLogger;
+        private final AgentLog techLog;
+
+        SyncRun(int exitCode, SyncResult result, SyncReport report, AgentConfig config,
+                RunLogger runLogger, AgentLog techLog) {
+            this.exitCode = exitCode;
+            this.result = result;
+            this.report = report;
+            this.config = config;
+            this.runLogger = runLogger;
+            this.techLog = techLog;
+        }
+
+        int exitCode() {
+            return exitCode;
+        }
+
+        @Override
+        public void close() {
+            if (runLogger != null) {
+                runLogger.close();
+            }
+            if (techLog != null) {
+                techLog.close();
+            }
+        }
+    }
+
+    /**
+     * 跑一次完整同步：读配置、定实例目录、写日志与摘要、算出退出码。
+     *
+     * <p>失败也要返回一个带退出码的 {@link SyncRun}（而不是直接 return 码），
+     * 这样弹窗路径能拿到「为什么失败」并原地重试。</p>
+     */
+    private SyncRun runSyncAttempt(CliArgs args) {
         Path configPath = configPath(args);
         AgentConfig config = AgentConfig.load(configPath);
         if (config == null) {
             System.err.println("[gtnh-sync-agent] 配置无法读取：" + configPath);
-            return SyncResult.CONFIG_ERROR;
+            return new SyncRun(SyncResult.CONFIG_ERROR, null, null, null, null, null);
         }
         // 命令行覆盖配置：启动器可以在不改玩家配置文件的前提下限定本次行为。
         if (args.dryRun != null) {
@@ -221,11 +294,11 @@ public final class Main {
         if (instance == null) {
             System.err.println("[gtnh-sync-agent] 没有实例目录：请传 --instance <目录>，"
                 + "或在配置文件的 instancePath 里写");
-            return SyncResult.CONFIG_ERROR;
+            return new SyncRun(SyncResult.CONFIG_ERROR, null, null, config, null, null);
         }
         if (!Files.isDirectory(instance)) {
             System.err.println("[gtnh-sync-agent] 实例目录不存在：" + instance);
-            return SyncResult.CONFIG_ERROR;
+            return new SyncRun(SyncResult.CONFIG_ERROR, null, null, config, null, null);
         }
 
         Path jarDir = SyncAgent.agentJarDir();
@@ -256,17 +329,12 @@ public final class Main {
             runLogger.recordReport(report, reported);
             runLogger.writeSummary(report, reported);
             printSyncResult(reported, args.json);
-            return code;
+            return new SyncRun(code, reported, report, config, runLogger, techLog);
         } catch (Throwable t) {
             runLogger.error("同步异常：" + t);
             runLogger.writeSummary(null, null);
             System.err.println("[gtnh-sync-agent] 同步失败：" + t);
-            return SyncResult.FAILURES;
-        } finally {
-            runLogger.close();
-            if (techLog != null) {
-                techLog.close();
-            }
+            return new SyncRun(SyncResult.FAILURES, null, null, config, runLogger, techLog);
         }
     }
 

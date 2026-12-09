@@ -24,6 +24,8 @@ tasks.withType(JavaCompile).configureEach {
 
 tasks.withType(Test).configureEach {
     systemProperty "file.encoding", "UTF-8"
+    // 测试里没有真人点按钮：关掉 WO-11 的失败弹窗，免得测试卡在窗口上。
+    systemProperty "gtnh.sync.no-gui", "true"
 }
 
 dependencies {
