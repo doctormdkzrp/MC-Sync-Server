@@ -602,6 +602,41 @@ export class AdminStore {
       .sort((a, b) => b.version - a.version);
   }
 
+  /**
+   * 最近几次改动：按分钟聚合，同一分钟内写入的多个文件算一次。
+   * 给总览页用，取不到时返回空数组，不抛。
+   */
+  recentHistory(limit = 3): { at: string; summary: string; files: number }[] {
+    let items: HistoryItem[] = [];
+    try {
+      items = this.allHistory().slice().sort((a, b) => (a.savedAt < b.savedAt ? 1 : -1));
+    } catch {
+      return [];
+    }
+    const buckets = new Map<string, { at: string; paths: Set<string> }>();
+    for (const it of items) {
+      const minute = String(it.savedAt).slice(0, 16);
+      const b = buckets.get(minute);
+      if (b) b.paths.add(it.path);
+      else buckets.set(minute, { at: it.savedAt, paths: new Set([it.path]) });
+    }
+    return [...buckets.values()]
+      .sort((a, b) => (a.at < b.at ? 1 : -1))
+      .slice(0, limit)
+      .map((b) => {
+        const paths = [...b.paths];
+        const head = paths
+          .slice(0, 3)
+          .map((p) => p.split("/").pop() ?? p)
+          .join("、");
+        return {
+          at: b.at,
+          summary: paths.length > 3 ? `${head} 等 ${paths.length} 个文件` : head,
+          files: paths.length,
+        };
+      });
+  }
+
   /** 一次扫描出「每个路径有几版历史」，给列表页用（别在循环里逐个查）。 */
   historyCountMap(): Map<string, number> {
     const m = new Map<string, number>();

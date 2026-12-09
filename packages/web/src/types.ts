@@ -38,7 +38,12 @@ export interface PackPreset {
 export interface Overview {
   version: number
   mods: number
+  modsTotal?: number
+  modsServer?: number
+  modsClientOnly?: number
   configFiles: number
+  configWhitelist?: number
+  updatedAt?: TimeLike | null
   repoBytes: number
   repoFiles?: number
   pack?: PackInfo | null
@@ -46,6 +51,9 @@ export interface Overview {
   recycle?: { count?: number; bytes?: number } | null
   instance?: { running?: boolean; configured?: boolean } | null
   clients?: number
+  clientCount?: number
+  clientList?: AgentClient[]
+  recentChanges?: { at: TimeLike; summary: string; files: number }[]
   agent?: AgentLatest | null
 }
 

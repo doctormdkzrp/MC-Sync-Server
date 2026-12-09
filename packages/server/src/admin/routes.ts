@@ -402,20 +402,33 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       }
       const lastManifest = core.getManifest("default");
       const settings = store.settings();
+      const modCount = fs.existsSync(path.join(repoRoot, "mods"))
+        ? fs.readdirSync(path.join(repoRoot, "mods"), { withFileTypes: true }).filter((d) => d.isFile()).length
+        : 0;
+      const clientOnly = (cfg.admin?.client_only_mods ?? []).length;
+      const whitelist = store.effectiveConfigWhitelist(cfg.configWhitelist);
+      const clientsArr = store.clients();
       return {
         version: core.version,
+        updatedAt: lastManifest.generated ?? null,
         pack: core.packInfo(),
-        mods: fs.existsSync(path.join(repoRoot, "mods"))
-          ? fs.readdirSync(path.join(repoRoot, "mods"), { withFileTypes: true }).filter((d) => d.isFile()).length
-          : 0,
+        /** 兼容旧前端：数字。新前端用下面的扁平字段。 */
+        mods: modCount,
+        modsTotal: modCount,
+        modsServer: Math.max(0, modCount - clientOnly),
+        modsClientOnly: clientOnly,
         configFiles: listFiles(path.join(repoRoot, "config")).length,
+        configWhitelist: whitelist ? whitelist.length : 0,
         repoBytes: totalBytes,
         repoFiles: totalFiles,
         lastSubmit: { at: lastManifest.generated, profile: lastManifest.profile },
         recycle: { count: store.recycleList().length, bytes: store.recycleUsedBytes() },
         settings,
         instance: { running, configured: instance.configured },
-        clients: store.clients().length,
+        clients: clientsArr.length,
+        clientCount: clientsArr.length,
+        clientList: clientsArr,
+        recentChanges: store.recentHistory(3),
         agent: store.agentMeta(),
       };
     });
