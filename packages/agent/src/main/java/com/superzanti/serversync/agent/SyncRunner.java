@@ -53,6 +53,32 @@ public class SyncRunner {
         boolean delete(Path path) throws IOException;
     }
 
+    /**
+     * 动作级回调，供 {@link SyncReport} 收集「这轮到底动了什么」。
+     *
+     * <p>为空实现时行为与之前完全一致——premain 与老的 CLI 都不传 observer。
+     * 下载是并发执行的，实现方自己要保证线程安全。</p>
+     */
+    public interface Observer {
+        default void onDownloaded(String dir, String path, String reason) {
+        }
+
+        default void onDownloadFailed(String dir, String path, String detail) {
+        }
+
+        default void onHashMismatch(String dir, String path, String expected, String actual) {
+        }
+
+        default void onDeleted(String dir, String path) {
+        }
+
+        default void onDeleteFailed(String dir, String path, String detail) {
+        }
+    }
+
+    private static final Observer NO_OP_OBSERVER = new Observer() {
+    };
+
     private final AgentConfig config;
     private final AgentLog log;
     private final SyncHttp http;
@@ -74,6 +100,7 @@ public class SyncRunner {
     private FileDeleter fileDeleter = Files::deleteIfExists;
     private int deleteAttempts = DEFAULT_DELETE_ATTEMPTS;
     private long deleteRetrySleepMillis = DEFAULT_DELETE_RETRY_SLEEP_MILLIS;
+    private Observer observer = NO_OP_OBSERVER;
 
     public SyncRunner(AgentConfig config, AgentLog log, SyncHttp http, Path instanceRoot, long deadlineNanos) {
         this.config = config;
@@ -94,6 +121,11 @@ public class SyncRunner {
     /** 测试接缝：调小重试间隔，避免用例里真的 sleep。 */
     void setDeleteRetrySleepMillis(long millis) {
         this.deleteRetrySleepMillis = Math.max(0L, millis);
+    }
+
+    /** 接受动作级回调；null 视为不要回调。 */
+    public void setObserver(Observer observer) {
+        this.observer = observer == null ? NO_OP_OBSERVER : observer;
     }
 
     /** 删除重试后仍失败的文件（rel path，按发现顺序）。 */
@@ -223,6 +255,7 @@ public class SyncRunner {
         if (target == null) {
             log.warn("refusing unsafe path: " + entry.path);
             failed.incrementAndGet();
+            observer.onDownloadFailed(entry.dir, entry.path, "路径不安全，拒绝写入：" + entry.path);
             return;
         }
         if (config.dryRun) {
@@ -238,11 +271,14 @@ public class SyncRunner {
         // 第二轮：只在「下载成功但 sha256 不对」时发生——服务端可能在传输中换了文件，
         // 直接放弃会让客户端永久缺这个文件（下次还会撞同样的镜像），所以必须重下一次。
         boolean mismatch = false;
+        String lastActualHash = null;
         for (int round = 0; round < HASH_ROUNDS; round++) {
             if (isBudgetExceeded()) {
                 deleteQuietly(part);
                 failed.incrementAndGet();
                 log.warn("budget exceeded while downloading " + entry.path);
+                observer.onDownloadFailed(entry.dir, entry.path,
+                    "超出本次同步的时间上限，未下载：" + entry.path);
                 return;
             }
             if (mismatch) {
@@ -256,6 +292,8 @@ public class SyncRunner {
                 deleteQuietly(part);
                 failed.incrementAndGet();
                 log.warn("giving up on " + entry.path + " after " + TRANSPORT_ATTEMPTS + " attempt(s)");
+                observer.onDownloadFailed(entry.dir, entry.path,
+                    entry.path + " 下载失败：连接超时或服务端返回错误");
                 return;
             }
 
@@ -266,6 +304,7 @@ public class SyncRunner {
                 deleteQuietly(part);
                 failed.incrementAndGet();
                 log.warn("hash failed for " + entry.path + ": " + t);
+                observer.onDownloadFailed(entry.dir, entry.path, entry.path + " 校验失败：" + t);
                 return;
             }
             if (actual != null && actual.equalsIgnoreCase(entry.sha256)) {
@@ -277,21 +316,25 @@ public class SyncRunner {
                     moveIntoPlace(part, target);
                     downloaded.incrementAndGet();
                     log.info("downloaded " + entry.path);
+                    observer.onDownloaded(entry.dir, entry.path, entry.reason);
                     return;
                 } catch (Throwable t) {
                     deleteQuietly(part);
                     failed.incrementAndGet();
                     log.warn("move failed for " + entry.path + ": " + t);
+                    observer.onDownloadFailed(entry.dir, entry.path, entry.path + " 落盘失败：" + t);
                     return;
                 }
             }
             // 校验不通过：丢掉半成品，进下一轮（还有轮次就重下，否则收工）。
+            lastActualHash = actual;
             deleteQuietly(part);
             mismatch = true;
         }
         failed.incrementAndGet();
         log.warn("hash still mismatched after re-download, skipped " + entry.path
             + " (expected " + entry.sha256 + ")");
+        observer.onHashMismatch(entry.dir, entry.path, entry.sha256, lastActualHash);
     }
 
     private boolean attemptDownload(String relativePath, Path part) {
@@ -325,7 +368,7 @@ public class SyncRunner {
             log.info("[dryRun] would delete " + entry.path);
             return;
         }
-        if (!deleteTarget(entry.path, target)) {
+        if (!deleteTarget(entry.dir, entry.path, target)) {
             return;
         }
         // deleteTarget 已经记了日志/计数。
@@ -350,11 +393,11 @@ public class SyncRunner {
             log.info("[dryRun] would delete " + relPath);
             return true;
         }
-        return deleteTarget(relPath, target);
+        return deleteTarget(null, relPath, target);
     }
 
     /** 安全检查（目录/链接）放这里，重试逻辑在 {@link #deleteWithRetry}。 */
-    private boolean deleteTarget(String relPath, Path target) {
+    private boolean deleteTarget(String dir, String relPath, Path target) {
         try {
             if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
                 // Never delete directories here; only files.
@@ -368,16 +411,17 @@ public class SyncRunner {
             }
         } catch (Throwable t) {
             log.warn("delete precheck failed for " + relPath + ": " + t);
+            observer.onDeleteFailed(dir, relPath, relPath + " 无法删除：" + t);
             return false;
         }
-        return deleteWithRetry(relPath, target);
+        return deleteWithRetry(dir, relPath, target);
     }
 
     /**
      * 删文件，失败就隔一会儿再试，总共 {@link #DEFAULT_DELETE_ATTEMPTS} 次。
      * 仍然失败 = 被别的进程占着，记进 blocked 并按工单要求落一条 error 日志。
      */
-    private boolean deleteWithRetry(String relPath, Path target) {
+    private boolean deleteWithRetry(String dir, String relPath, Path target) {
         int attempts = Math.max(1, deleteAttempts);
         Throwable last = null;
         for (int attempt = 1; attempt <= attempts; attempt++) {
@@ -387,6 +431,7 @@ public class SyncRunner {
                     deletedPaths.add(relPath);
                     blockedPaths.remove(relPath);
                     log.info("deleted " + relPath);
+                    observer.onDeleted(dir, relPath);
                     return true;
                 }
                 // 文件本来就不在：目标已经达成，不算失败。
@@ -406,6 +451,9 @@ public class SyncRunner {
         blockedPaths.add(relPath);
         log.error("cannot delete " + relPath + " after " + attempts + " tries: " + last
             + "; queued as pendingDelete");
+        // 工单要求日志里能直接搜到中文「无法删除」，英文那行保留（既有用例断言它）。
+        log.error("无法删除 " + relPath + "：" + last + "（已重试 " + attempts + " 次，记入下次启动重试）");
+        observer.onDeleteFailed(dir, relPath, relPath + " 无法删除：文件被占用");
         return false;
     }
 

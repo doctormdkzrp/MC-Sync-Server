@@ -55,6 +55,33 @@ public final class SyncPlanner {
         List<String> keepGlobs,
         boolean hashCheck) {
 
+        return plan(dirPath, allFiles, localFiles, ignoreGlobs, keepGlobs, hashCheck, null);
+    }
+
+    /**
+     * 带 config 白名单的 authoritative 规划。
+     *
+     * <p>{@code whitelist == null} 时行为与老版本完全一致（整目录镜像）。
+     * 非 null 时（服务端下发了 configWhitelist）：</p>
+     *
+     * <ul>
+     *   <li>清单里白名单外的文件不进计划——不下载、不覆盖；</li>
+     *   <li>本地白名单外的多余文件**既不删除也不记 skip**——完全不读不写不删，
+     *       连计划里都不出现（工单原话「白名单外完全不读不写不删」）。</li>
+     * </ul>
+     *
+     * <p>白名单条目是相对 {@code dirPath} 的路径（例如 {@code GregTech/GregTech.cfg}），
+     * 所以比较前要先把实例相对路径的前缀裁掉。</p>
+     */
+    public static List<ActionEntry> plan(
+        String dirPath,
+        List<ManifestFile> allFiles,
+        List<LocalFile> localFiles,
+        List<String> ignoreGlobs,
+        List<String> keepGlobs,
+        boolean hashCheck,
+        List<String> whitelist) {
+
         List<ActionEntry> plan = new ArrayList<>();
 
         Map<String, LocalFile> localByPath = new LinkedHashMap<>();
@@ -88,6 +115,9 @@ public final class SyncPlanner {
                     continue;
                 }
                 if (dirPath != null && !dirPath.equals(file.dir)) {
+                    continue;
+                }
+                if (whitelist != null && !ConfigWhitelist.matchesAny(whitelist, whitelistRel(dirPath, key))) {
                     continue;
                 }
                 expectedByPath.put(key, file);
@@ -129,6 +159,17 @@ public final class SyncPlanner {
                     // Server-only file: never download it, and never delete a local copy because of it.
                     continue;
                 }
+                if (whitelist != null) {
+                    String whitelistPath = whitelistRel(dirPath, local.relPath);
+                    if (!ConfigWhitelist.matchesAny(whitelist, whitelistPath)) {
+                        // 白名单外：不删、不记、当它不存在（工单要求「完全不读不写不删」）。
+                        continue;
+                    }
+                    // 白名单内、库里没有这份：工单明确「不删除」，只留一条跳过记录，
+                    // 由调用方打 WARN「库中无此白名单文件」。
+                    plan.add(ActionEntry.skip(local.relPath, "server-missing"));
+                    continue;
+                }
                 if (GlobMatch.matchesAny(local.relPath, ignoreGlobs) || GlobMatch.matchesAny(local.relPath, keepGlobs)) {
                     plan.add(ActionEntry.skip(local.relPath, "ignored"));
                 } else {
@@ -138,6 +179,24 @@ public final class SyncPlanner {
         }
 
         return plan;
+    }
+
+    /**
+     * 把实例相对路径裁成「相对规则目录」的路径，供白名单比较用。
+     * 例如 dirPath=config、key=config/GregTech/GregTech.cfg → GregTech/GregTech.cfg。
+     */
+    static String whitelistRel(String dirPath, String instanceRelativePath) {
+        if (instanceRelativePath == null) {
+            return "";
+        }
+        if (dirPath == null || dirPath.isEmpty()) {
+            return instanceRelativePath;
+        }
+        String prefix = dirPath.endsWith("/") ? dirPath : dirPath + "/";
+        if (instanceRelativePath.startsWith(prefix)) {
+            return instanceRelativePath.substring(prefix.length());
+        }
+        return instanceRelativePath;
     }
 
     /**

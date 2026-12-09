@@ -39,6 +39,11 @@ public class StateStore {
          * 交给正常提交逻辑按新内容处理，不必硬塞旧内容上去。</p>
          */
         public Map<String, String> pendingSubmits = new LinkedHashMap<>();
+        /**
+         * 上一次「启动前上传」成功的时间（epoch millis，WO-10）。
+         * 0 表示从没传过 —— 首次要全传。mtime 晚于它才视为「上次会话改过、还没传」。
+         */
+        public long lastUploadedAt = 0L;
     }
 
     private final Path file;
@@ -67,6 +72,7 @@ public class StateStore {
             state.deleted = getInt(root, "deleted", 0);
             state.pendingDeletes = getStringList(root, "pendingDeletes");
             state.pendingSubmits = getStringMap(root, "pendingSubmits");
+            state.lastUploadedAt = getLong(root, "lastUploadedAt", 0L);
             return state;
         } catch (Throwable t) {
             log.warn("state read failed: " + t);
@@ -110,6 +116,7 @@ public class StateStore {
                 }
             }
             root.add("pendingSubmits", pendingSubmits);
+            root.add("lastUploadedAt", state.lastUploadedAt);
             String json = root.toString();
 
             Path tmp = file.resolveSibling(file.getFileName().toString() + ".tmp");
@@ -142,6 +149,18 @@ public class StateStore {
             return fallback;
         }
         return value.asString();
+    }
+
+    private static long getLong(JsonObject object, String name, long fallback) {
+        JsonValue value = object.get(name);
+        if (value == null || value.isNull() || !value.isNumber()) {
+            return fallback;
+        }
+        try {
+            return value.asLong();
+        } catch (Throwable t) {
+            return fallback;
+        }
     }
 
     private static List<String> getStringList(JsonObject object, String name) {

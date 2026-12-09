@@ -33,6 +33,11 @@ public class AgentConfig {
     public int downloadThreads = 4;
     public boolean fullCheck = false;
     public boolean dryRun = false;
+    /**
+     * WO-10：sync 里先把「上次会话改过的乙类文件」上传，再开始下载。
+     * 目前只由命令行 {@code --upload-pending} 打开；配置文件和 premain 路径不受影响。
+     */
+    public boolean uploadPending = false;
     public String logFile = DEFAULT_LOG_FILE;
     public String stateFile = DEFAULT_STATE_FILE;
     public List<String> ignoreGlobs = new ArrayList<>();

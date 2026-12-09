@@ -3,8 +3,13 @@ package com.superzanti.serversync.agent.cli;
 import com.superzanti.serversync.agent.AgentConfig;
 import com.superzanti.serversync.agent.AgentLog;
 import com.superzanti.serversync.agent.AgentVersion;
+import com.superzanti.serversync.agent.RunLogger;
 import com.superzanti.serversync.agent.SyncAgent;
+import com.superzanti.serversync.agent.SyncReport;
 import com.superzanti.serversync.agent.SyncResult;
+import com.superzanti.serversync.agent.ui.GuiSupport;
+import com.superzanti.serversync.agent.ui.SyncDialog;
+import com.superzanti.serversync.agent.ui.SyncDialogModel;
 
 import java.io.PrintStream;
 import java.nio.file.Files;
@@ -186,13 +191,87 @@ public final class Main {
 
     /**
      * 同步一次。CLI 才关心退出码；javaagent 那条路径永远不看（fail-open）。
+     *
+     * <p>启动前同步（WO-08）比之前的 {@code sync} 多三件事：确认实例目录、把这一轮
+     * 动了什么写进 {@code .mcsync/logs} 与 {@code .mcsync/last-sync.txt}、把失败分类成
+     * 启动器能判读的退出码（3 mods 删不掉 / 4 连不上 / 5 下载或校验失败 / 6 服务端版本落后）。</p>
      */
     private int sync(CliArgs args) {
+        SyncRun first = runSyncAttempt(args);
+        if (first.exitCode() == SyncResult.OK) {
+            first.close();
+            return SyncResult.OK;
+        }
+        SyncRun[] current = {first};
+        SyncDialogModel model = SyncDialogModel.of(first.exitCode(), first.result, first.report, first.config);
+        // WO-11：Windows 上失败时弹窗给玩家选「重试 / 继续启动 / 退出」；
+        // 无界面时把同样内容写 stderr，行为等同「退出」。
+        if (GuiSupport.canShowDialog(args.noGui)) {
+            try {
+                return SyncDialog.show(model, () -> {
+                    current[0].close();
+                    // 重试 = 再跑一次完整同步，默认带上「先上传上次的个人数据」。
+                    args.uploadPending = true;
+                    current[0] = runSyncAttempt(args);
+                    return SyncDialogModel.of(current[0].exitCode(), current[0].result,
+                        current[0].report, current[0].config);
+                });
+            } finally {
+                current[0].close();
+            }
+        }
+        GuiSupport.printFallback(System.err, model);
+        first.close();
+        return first.exitCode();
+    }
+
+    /** 一次同步尝试的产物：结果、报告、退出码、以及需要关闭的两个日志。 */
+    private static final class SyncRun implements AutoCloseable {
+
+        final int exitCode;
+        final SyncResult result;
+        final SyncReport report;
+        final AgentConfig config;
+        private final RunLogger runLogger;
+        private final AgentLog techLog;
+
+        SyncRun(int exitCode, SyncResult result, SyncReport report, AgentConfig config,
+                RunLogger runLogger, AgentLog techLog) {
+            this.exitCode = exitCode;
+            this.result = result;
+            this.report = report;
+            this.config = config;
+            this.runLogger = runLogger;
+            this.techLog = techLog;
+        }
+
+        int exitCode() {
+            return exitCode;
+        }
+
+        @Override
+        public void close() {
+            if (runLogger != null) {
+                runLogger.close();
+            }
+            if (techLog != null) {
+                techLog.close();
+            }
+        }
+    }
+
+    /**
+     * 跑一次完整同步：读配置、定实例目录、写日志与摘要、算出退出码。
+     *
+     * <p>失败也要返回一个带退出码的 {@link SyncRun}（而不是直接 return 码），
+     * 这样弹窗路径能拿到「为什么失败」并原地重试。</p>
+     */
+    private SyncRun runSyncAttempt(CliArgs args) {
         Path configPath = configPath(args);
         AgentConfig config = AgentConfig.load(configPath);
         if (config == null) {
             System.err.println("[gtnh-sync-agent] 配置无法读取：" + configPath);
-            return SyncResult.CONFIG_ERROR;
+            return new SyncRun(SyncResult.CONFIG_ERROR, null, null, null, null, null);
         }
         // 命令行覆盖配置：启动器可以在不改玩家配置文件的前提下限定本次行为。
         if (args.dryRun != null) {
@@ -204,26 +283,108 @@ public final class Main {
         if (args.profile != null && !args.profile.isEmpty()) {
             config.defaultProfile = args.profile;
         }
+        if (args.uploadPending) {
+            config.uploadPending = true;
+        }
+        if (args.instancePath != null && !args.instancePath.isEmpty()) {
+            config.instancePath = args.instancePath;
+        }
+
+        Path instance = resolveInstance(args, config);
+        if (instance == null) {
+            System.err.println("[gtnh-sync-agent] 没有实例目录：请传 --instance <目录>，"
+                + "或在配置文件的 instancePath 里写");
+            return new SyncRun(SyncResult.CONFIG_ERROR, null, null, config, null, null);
+        }
+        if (!Files.isDirectory(instance)) {
+            System.err.println("[gtnh-sync-agent] 实例目录不存在：" + instance);
+            return new SyncRun(SyncResult.CONFIG_ERROR, null, null, config, null, null);
+        }
 
         Path jarDir = SyncAgent.agentJarDir();
-        // CLI 场景下日志跟配置文件放一起：用 -jar 跑的时候 jar 的位置可能很随机
-        // （比如管理台下载到实例目录，或者被人复制到别处），把 agent.log 写在 jar 旁边
-        // 会散落到用户意想不到的地方。javaagent 那边保持老语义（相对 jar 目录）。
+        Path logFile = args.logFile != null && !args.logFile.isEmpty()
+            ? resolveAgainst(instance, args.logFile)
+            : RunLogger.defaultLogFile(instance);
+        Path summaryFile = args.summaryFile != null && !args.summaryFile.isEmpty()
+            ? resolveAgainst(instance, args.summaryFile)
+            : RunLogger.defaultSummaryFile(instance);
+
+        // 技术日志（AgentLog）保持老语义：跟配置文件放一起，方便人工排查。
         Path logBase = configPath.getParent() != null ? configPath.getParent() : jarDir;
-        Path logPath = resolveLogPath(config, logBase);
-        AgentLog log = null;
+        Path techLogPath = resolveLogPath(config, logBase);
+        AgentLog techLog = null;
+        RunLogger runLogger = new RunLogger(logFile, summaryFile);
         try {
-            log = new AgentLog(logPath);
-            SyncResult result = SyncAgent.runSyncOnce(config, jarDir, log, null);
-            printSyncResult(result, args.json);
-            return result.exitCode;
+            techLog = new AgentLog(techLogPath);
+            // CLI 是独立进程：先把 premain 留下的进程级接力状态清掉，否则同 JVM 里先跑过
+            // 阻塞阶段（测试、嵌入调用）会把 mods 规则误判成「已经对齐」而跳过同步。
+            SyncAgent.beginStandaloneRun();
+            SyncReport report = new SyncReport();
+            SyncResult result = SyncAgent.runSyncOnce(config, jarDir, techLog, null, report);
+            // 退出码先按失败分类映射，日志/摘要/JSON 都写映射后的码 —— 否则玩家看到的
+            // last-sync.txt 里是 1，启动器实际拿到的是 4，对不上就没法排查。
+            int code = exitCodeFor(result, report);
+            SyncResult reported = result != null && result.exitCode == code
+                ? result : SyncResult.withExitCode(code, result, result == null ? "" : result.message);
+            runLogger.recordReport(report, reported);
+            runLogger.writeSummary(report, reported);
+            printSyncResult(reported, args.json);
+            return new SyncRun(code, reported, report, config, runLogger, techLog);
         } catch (Throwable t) {
+            runLogger.error("同步异常：" + t);
+            runLogger.writeSummary(null, null);
             System.err.println("[gtnh-sync-agent] 同步失败：" + t);
-            return SyncResult.FAILURES;
-        } finally {
-            if (log != null) {
-                log.close();
+            return new SyncRun(SyncResult.FAILURES, null, null, config, runLogger, techLog);
+        }
+    }
+
+    /**
+     * 把「结果 + 失败分类」换成启动器能判读的退出码。
+     *
+     * <p>顺序有讲究：删不掉的 mods 最严重（带着它进游戏必崩），所以先判它；连不上服务端
+     * 其次；最后才是下载/校验失败。{@link SyncResult#CONFIG_ERROR} 与版本落后直接透传。</p>
+     */
+    static int exitCodeFor(SyncResult result, SyncReport report) {
+        if (report != null) {
+            if (report.hasDeleteFailure()) {
+                return SyncResult.EXIT_MODS_DELETE_FAILED;
             }
+            if (report.hasFailure(SyncReport.FAIL_VERSION)) {
+                return SyncResult.EXIT_SERVER_STALE;
+            }
+            if (report.hasFailure(SyncReport.FAIL_CONNECT)) {
+                return SyncResult.EXIT_CONNECT_FAILED;
+            }
+            if (report.hasTransferFailure()) {
+                return SyncResult.EXIT_TRANSFER_FAILED;
+            }
+        }
+        return result == null ? SyncResult.FAILURES : result.exitCode;
+    }
+
+    /** 相对路径按实例目录解析，绝对路径原样归一化。 */
+    private static Path resolveAgainst(Path instance, String value) {
+        Path path = Paths.get(value);
+        return path.isAbsolute() ? path.normalize() : instance.resolve(path).normalize();
+    }
+
+    /**
+     * 实例目录：命令行 {@code --instance} 最优先，其次配置里的 {@code instancePath}。
+     * 两个都没有就返回 null，由调用方按「参数错误」处理。
+     */
+    private static Path resolveInstance(CliArgs args, AgentConfig config) {
+        String value = args.instancePath;
+        if ((value == null || value.isEmpty()) && config != null) {
+            value = config.instancePath;
+        }
+        if (value == null || value.isEmpty()) {
+            return null;
+        }
+        try {
+            Path path = Paths.get(value);
+            return path.isAbsolute() ? path.normalize() : path.toAbsolutePath().normalize();
+        } catch (Throwable t) {
+            return null;
         }
     }
 

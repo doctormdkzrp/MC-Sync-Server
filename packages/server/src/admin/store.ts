@@ -142,6 +142,8 @@ export class AdminStore {
     dirRules?: DirRule[] | null;
     /** v0.4：整合包元信息 */
     pack?: PackInfo;
+    /** WO-09：管理台设过的 config 同步白名单；缺省/null = 没设过 */
+    configWhitelist?: string[];
   };
 
   constructor(
@@ -173,6 +175,9 @@ export class AdminStore {
       strategies: Array.isArray(raw.strategies) ? raw.strategies : [],
       dirRules: Array.isArray(raw.dirRules) ? raw.dirRules : null,
       pack: raw.pack && typeof raw.pack === "object" ? raw.pack : {},
+      configWhitelist: Array.isArray(raw.configWhitelist)
+        ? raw.configWhitelist.filter((s: unknown) => typeof s === "string")
+        : undefined,
     };
 
     const { token, generated } = this.bootstrapAdminToken(adminCfg);
@@ -279,6 +284,30 @@ export class AdminStore {
     this.meta.dirRules = rules;
     this.saveMeta();
     return this.meta.dirRules;
+  }
+
+  // ---- config 同步白名单（WO-09）----
+  /**
+   * 管理台设过的白名单；`null` = 没设过（回落到 config.json / 老行为）。
+   * 注意与「设过但是空数组」区分：空数组是显式的「不同步任何 config」。
+   */
+  configWhitelist(): string[] | null {
+    return Array.isArray(this.meta.configWhitelist) ? this.meta.configWhitelist : null;
+  }
+
+  /** 传 null 清掉管理台覆盖（回到 config.json / 老行为）。 */
+  setConfigWhitelist(list: string[] | null): string[] | null {
+    if (list === null) delete this.meta.configWhitelist;
+    else this.meta.configWhitelist = [...list];
+    this.saveMeta();
+    return this.configWhitelist();
+  }
+
+  /** 生效的白名单：管理台覆盖 > config.json > 缺省（undefined = 老行为）。 */
+  effectiveConfigWhitelist(fromConfig: string[] | undefined): string[] | undefined {
+    const own = this.configWhitelist();
+    if (own !== null) return own;
+    return Array.isArray(fromConfig) ? fromConfig : undefined;
   }
 
   // ---- 整合包元信息（v0.4）----

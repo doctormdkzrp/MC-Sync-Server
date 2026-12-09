@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { DirRule, McsConfig, ServerConfig, normPosix, resolveWithin } from "../config.js";
+import { matchesAny } from "../whitelist.js";
 import { AdminStore } from "./store.js";
 import { CompareResult, compareContent } from "./semantic.js";
 
@@ -30,6 +31,11 @@ export interface DirDiff {
    * 前端据此提示「这些是服务端自有的，不同步也不删」。
    */
   removesBlocked?: string;
+  /**
+   * WO-09：被 config 白名单挡在外面的文件数（这条规则内）。
+   * 有值说明 config 白名单生效；这些文件不进 adds / updates / removes。
+   */
+  configOutOfScope?: number;
   /** 为什么不同步 */
   note?: string;
   /**
@@ -101,6 +107,11 @@ export interface SyncPlan {
   skippedRemoves: string[];
   /** 字节不同但语义相同的文件（不会推）。前端默认折叠成一行。 */
   cosmetic: CosmeticItem[];
+  /**
+   * WO-09：所有 config 规则被白名单挡在外面的文件数合计。
+   * 没配置白名单（老行为）时恒为 0。
+   */
+  configOutOfScope: number;
 }
 
 export interface ApplyResult {
@@ -310,9 +321,31 @@ export class McInstance {
     });
   }
 
+  /**
+   * 规则下的相对路径 → 实例上的绝对路径（管理台「config 键级差异」用）。
+   * 规则或实例没配置时返回 null。
+   */
+  instancePathOf(rulePath: string, rel: string): string | null {
+    const target = this.targetFor(normPosix(rulePath));
+    if (!target) return null;
+    const clean = normPosix(rel);
+    return clean ? path.join(target, ...clean.split("/")) : target;
+  }
+
+  /**
+   * 这条规则该用哪份 config 白名单。
+   * 只有 config 类规则（config 目录本身或其子目录）才受白名单约束，mods 等其它目录一律 null。
+   * 返回值：`undefined` = 白名单没配置 → 老行为（整目录）；数组 = 只处理命中项。
+   */
+  private effectiveConfigWhitelist(relDir: string): string[] | undefined {
+    const norm = normPosix(relDir);
+    const isConfigRule = norm === "config" || norm.startsWith("config/");
+    if (!isConfigRule) return undefined;
+    return this.store.effectiveConfigWhitelist(this.cfg.configWhitelist);
+  }
+
   /** 单条规则的差异。 */
-  private diffRule(rule: DirRule): DirDiff {
-    const relDir = normPosix(rule.path);
+  private diffRule(rule: DirRule): DirDiff {    const relDir = normPosix(rule.path);
     const target = this.targetFor(relDir);
     const topLevelOnly = rule.topLevelOnly === true;
     const out: DirDiff = {
@@ -373,6 +406,12 @@ export class McInstance {
     }
     // 单文件规则（例如 options.txt 被设成 authoritative）
     if (fs.existsSync(srcAbs) && fs.statSync(srcAbs).isFile()) {
+      const whitelist = this.effectiveConfigWhitelist(relDir);
+      if (whitelist !== undefined && !matchesAny(whitelist, relDir)) {
+        out.configOutOfScope = 1;
+        out.note = "不在 config 白名单里";
+        return out;
+      }
       const dst = path.join(target);
       if (!fs.existsSync(dst)) {
         if (rule.syncAdds === false) out.skippedAdds.push(relDir);
@@ -387,6 +426,10 @@ export class McInstance {
     const srcFiles = listFiles(srcAbs, topLevelOnly);
     const srcSet = new Set(srcFiles);
     const syncAdds = rule.syncAdds !== false;
+    // WO-09：config 白名单。undefined = 没配置，保持老行为（整目录）；
+    // 数组（含空）时只处理命中项，其余既不下发也不删除。
+    const whitelist = this.effectiveConfigWhitelist(relDir);
+    const outOfScope = new Set<string>();
     for (const rel of srcFiles) {
       if (relDir === "mods") {
         // mods 目录要按类型过滤：纯客户端 mod 不进服务端
@@ -395,6 +438,11 @@ export class McInstance {
       if (rule.exclude && rule.exclude.length) {
         // exclude 交给服务端组装清单时处理过；这里再兜一层，避免把 .disabled 推上去
         if (rule.exclude.some((p) => simpleGlob(p, rel))) continue;
+      }
+      if (whitelist !== undefined && !matchesAny(whitelist, rel)) {
+        // 白名单外：不比对、不下发（也不计入 skippedAdds——它根本不在同步范围里）
+        outOfScope.add(rel);
+        continue;
       }
       const src = path.join(srcAbs, ...rel.split("/"));
       const dst = path.join(target, ...rel.split("/"));
@@ -420,12 +468,18 @@ export class McInstance {
       for (const rel of listFiles(target, topLevelOnly)) {
         if (relDir === "mods" && rel.includes("/") && topLevelOnly) continue;
         if (keep.has(path.basename(rel).toLowerCase())) continue;
+        if (whitelist !== undefined && !matchesAny(whitelist, rel)) {
+          outOfScope.add(rel);
+          continue;
+        }
         if (!srcSet.has(rel)) {
           if (!mayRemove || rule.syncRemoves === false) out.skippedRemoves.push(rel);
           else out.removes.push(rel);
         }
       }
     }
+    // 仓库侧与实例侧都算一遍，同一个文件只计一次（白名单外 = 不在同步范围）
+    if (whitelist !== undefined) out.configOutOfScope = outOfScope.size;
     out.adds.sort();
     out.updates.sort();
     out.removes.sort();
@@ -454,12 +508,14 @@ export class McInstance {
     const cosmetic: CosmeticItem[] = [];
     const updateDetails: UpdateDetail[] = [];
     const tag = (d: DirDiff, rel: string): string => (rel ? `${d.path}/${rel}` : d.path);
+    let configOutOfScope = 0;
     for (const d of dirs) {
       totals.adds += d.adds.length;
       totals.updates += d.updates.length;
       totals.removes += d.removes.length;
       totals.unchanged += d.unchanged;
       totals.cosmetic += d.cosmeticCount;
+      configOutOfScope += d.configOutOfScope ?? 0;
       adds.push(...d.adds.map((r) => tag(d, r)));
       updates.push(...d.updates.map((r) => tag(d, r)));
       removes.push(...d.removes.map((r) => tag(d, r)));
@@ -490,6 +546,7 @@ export class McInstance {
       skippedAdds,
       skippedRemoves,
       cosmetic,
+      configOutOfScope,
     };
   }
 

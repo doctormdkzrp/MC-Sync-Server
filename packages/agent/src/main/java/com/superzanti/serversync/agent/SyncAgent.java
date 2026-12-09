@@ -1,6 +1,7 @@
 package com.superzanti.serversync.agent;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.instrument.Instrumentation;
 import java.net.URL;
 import java.nio.file.Files;
@@ -8,8 +9,11 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -44,6 +48,19 @@ public class SyncAgent {
     }
 
     private SyncAgent() {
+    }
+
+    /**
+     * 单进程命令行（启动前同步）开跑前调用：把 premain 留下的进程级状态清干净。
+     *
+     * <p>{@code completedBlockingRules} 与 {@code preparedForWorker} 是给同一个进程里
+     * 「阻塞阶段 → 后台线程」接力用的。CLI 是独立进程，本来就不该继承它们；测试里同一个
+     * JVM 先跑过阻塞阶段再跑 CLI 时，不清就会把 mods 规则当成「已经对齐过」直接跳过，
+     * 同步变成空转。</p>
+     */
+    public static void beginStandaloneRun() {
+        completedBlockingRules = Collections.emptySet();
+        preparedForWorker = null;
     }
 
     private static void run(String args) {
@@ -146,20 +163,42 @@ public class SyncAgent {
      * 让调用方决定退出码——javaagent 那边永远不看退出码，CLI 那边据此返回。</p>
      */
     public static SyncResult runSyncOnce(AgentConfig config, Path jarDir, AgentLog log, StdinReplayStream stdin) {
+        return runSyncOnce(config, jarDir, log, stdin, null);
+    }
+
+    /**
+     * 同上，但把这一轮的动作级细节收进 {@code report}（启动前同步用）。
+     *
+     * <p>{@code report} 非 null 时多两件事：给 runner 挂观察者，以及在一开始就拒绝
+     * 「服务端版本比本机已同步版本还低」的情况——服务端回滚了，客户端按它同步等于降级，
+     * 只能拦下来人工看。javaagent 路径不传 report，行为与之前完全一致。</p>
+     */
+    public static SyncResult runSyncOnce(AgentConfig config, Path jarDir, AgentLog log,
+                                          StdinReplayStream stdin, SyncReport report) {
         try {
-            return sync(config, jarDir, log, stdin);
+            return sync(config, jarDir, log, stdin, report);
         } catch (Throwable t) {
             log.error("sync failed: " + t);
+            if (report != null) {
+                report.addFailure(SyncReport.FAIL_OTHER, "", "同步异常：" + t);
+            }
             return SyncResult.of(SyncResult.FAILURES, "sync failed: " + t);
         }
     }
 
     private static SyncResult sync(AgentConfig config, Path jarDir, AgentLog log, StdinReplayStream stdin) {
+        return sync(config, jarDir, log, stdin, null);
+    }
+
+    private static SyncResult sync(AgentConfig config, Path jarDir, AgentLog log,
+                                   StdinReplayStream stdin, SyncReport report) {
+        long startedNanos = System.nanoTime();
         SyncPreparation prep = takePrepared();
         if (prep == null || !prep.ok()) {
             prep = prepare(config, jarDir, log, stdin);
         }
         if (!prep.ok()) {
+            recordPrepFailure(report, prep.failure);
             return prep.failure;
         }
         Path instance = prep.instance;
@@ -171,8 +210,32 @@ public class SyncAgent {
         StateStore.State state = prep.state;
         boolean full = prep.full;
 
+        if (report != null) {
+            report.dryRun(config.dryRun);
+            report.manifest(manifest.version);
+            if (state.version > 0 && manifest.version < state.version) {
+                String detail = "服务端版本 " + manifest.version + " 低于本机已同步版本 " + state.version;
+                log.error(detail + "，拒绝同步（服务端回滚了？）");
+                report.addFailure(SyncReport.FAIL_VERSION, "", detail);
+                return SyncResult.of(SyncResult.FAILURES, detail);
+            }
+        }
+
+        // WO-10：先把上次会话改过的乙类文件传上去，再开始下载。
+        // 失败只 WARN：上传不阻断启动，也不改退出码。
+        if (config.uploadPending) {
+            PendingUploads.Result upload = PendingUploads.run(current, stateStore, state, log);
+            if (report != null) {
+                report.uploaded(upload.uploaded);
+                report.uploadFailed(upload.failed);
+            }
+        }
+
         long deadline = System.nanoTime() + (long) config.maxSeconds * 1_000_000_000L;
         SyncRunner runner = new SyncRunner(config, log, http, instance, deadline);
+        if (report != null) {
+            runner.setObserver(report);
+        }
 
         int authoritativePlanned = 0;
         for (DirRule rule : manifest.dirs) {
@@ -191,10 +254,21 @@ public class SyncAgent {
             }
             Path dirRoot = resolveLocal(instance, localName);
             List<SyncPlanner.LocalFile> localFiles = listLocalFiles(instance, dirRoot, full, log);
+            List<String> whitelist = configWhitelistFor(rule, manifest);
             List<ActionEntry> plan = SyncPlanner.plan(
-                rule.path, manifest.files, localFiles, config.ignoreGlobs, config.keepGlobs, full);
+                rule.path, manifest.files, localFiles, config.ignoreGlobs, config.keepGlobs, full, whitelist);
             authoritativePlanned += plan.size();
+            if (whitelist != null) {
+                logServerMissingWhitelistEntries(plan, log, report);
+            }
+            // config 覆盖前先留一份本地旧内容，落地后比一次键级差异（WO-09）。
+            Map<String, byte[]> configBefore = whitelist == null || report == null
+                ? null
+                : snapshotConfigBytes(instance, plan, log);
             runner.execute(plan);
+            if (configBefore != null) {
+                recordConfigKeyChanges(report, instance, configBefore, plan, log);
+            }
             // Empty-dir cleanup belongs to authoritative dirs only.
             runner.cleanupEmptyDirs(dirRoot);
             if (runner.isBudgetExceeded()) {
@@ -257,7 +331,7 @@ public class SyncAgent {
         int unionDownloaded = runner.getDownloaded() - authoritativeDownloaded;
         int unionFailed = runner.getFailed() - authoritativeFailed;
 
-        mergeKeyRules(current, manifest, instance, http, log);
+        mergeKeyRules(current, manifest, instance, http, log, report);
 
         runner.cleanupTemp();
 
@@ -283,12 +357,28 @@ public class SyncAgent {
             authoritativePlanned, authoritativeDownloaded, authoritativeDeleted, authoritativeFailed,
             current.unionRules.size(), unionPlanned, unionSkipped,
             unionUpToDate, unionLocalOnly, unionLocalNewer, unionDownloaded, unionFailed));
+        if (report != null) {
+            report.elapsed((System.nanoTime() - startedNanos) / 1_000_000L);
+        }
         System.out.println("[gtnh-sync-agent] version=" + manifest.version
             + " profile=" + profile
             + " downloaded=" + runner.getDownloaded()
             + " deleted=" + runner.getDeleted());
         return SyncResult.done(runner.getDownloaded(), runner.getDeleted(), runner.getFailed(),
             manifest.version, profile);
+    }
+
+    /** 准备阶段就失败（配置/连不上）时，把原因记进报告，供截图与摘要解释。 */
+    private static void recordPrepFailure(SyncReport report, SyncResult failure) {
+        if (report == null || failure == null) {
+            return;
+        }
+        String message = failure.message == null ? "" : failure.message;
+        if (failure.exitCode == SyncResult.CONFIG_ERROR) {
+            report.addFailure(SyncReport.FAIL_OTHER, "", "配置错误：" + message);
+        } else {
+            report.addFailure(SyncReport.FAIL_CONNECT, "", "未获取清单（无法连接服务端）：" + message);
+        }
     }
 
     /**
@@ -508,7 +598,7 @@ public class SyncAgent {
      * <p>dryRun 下必须只报告不落盘——否则「预览」会改掉真实文件，这个开关就没意义了。</p>
      */
     private static void mergeKeyRules(SyncSession session, Manifest manifest, Path instance,
-                                      SyncHttp http, AgentLog log) {
+                                      SyncHttp http, AgentLog log, SyncReport report) {
         for (DirRule rule : session.keyRules) {
             if (rule == null) {
                 continue;
@@ -517,12 +607,12 @@ public class SyncAgent {
                 log.info("[dryRun] would merge server key lines into " + localRoot(rule));
                 continue;
             }
-            mergeOneKeyRule(rule, manifest, instance, http, log);
+            mergeOneKeyRule(rule, manifest, instance, http, log, report);
         }
     }
 
     private static void mergeOneKeyRule(DirRule rule, Manifest manifest, Path instance,
-                                        SyncHttp http, AgentLog log) {
+                                        SyncHttp http, AgentLog log, SyncReport report) {
         ManifestFile keyFile = null;
         for (ManifestFile file : manifest.files) {
             if (file != null && file.dir != null && file.dir.equals(rule.path)) {
@@ -532,11 +622,19 @@ public class SyncAgent {
         }
         if (keyFile == null) {
             log.info(rule.path + ": key file not present in manifest, skipped");
+            if (report != null) {
+                report.addFailure(SyncReport.FAIL_OTHER, localRoot(rule),
+                    localRoot(rule) + " 库里没有这个白名单文件，未覆盖");
+            }
             return;
         }
         byte[] bytes = http.fetchBytes(keyFile.path);
         if (bytes == null) {
             log.warn(rule.path + ": key file download failed, skipped: " + keyFile.path);
+            if (report != null) {
+                report.addFailure(SyncReport.FAIL_DOWNLOAD, localRoot(rule),
+                    localRoot(rule) + " 下载失败，未合并配置项");
+            }
             return;
         }
         String localName = localRoot(rule);
@@ -557,6 +655,9 @@ public class SyncAgent {
             log.info(localName + " merged, " + result.keyLines + " key lines");
         } else {
             log.info(localName + " unchanged (" + result.keyLines + " key lines)");
+        }
+        if (report != null && (result.created || result.changed)) {
+            report.addConfigMerged(localName, result.keyLines, result.created);
         }
     }
 
@@ -616,6 +717,105 @@ public class SyncAgent {
             return instance;
         }
         return SafePaths.resolveWithin(instance, relativePosixPath);
+    }
+
+    /**
+     * config 规则该用的白名单：只有 {@code config} 目录（含其下的子目录规则）吃这个开关。
+     *
+     * <p>mods／resourcepacks 等目录必须继续整目录镜像——白名单只管 config，
+     * 拿它去过滤 mods 会漏装 mod（工单明确「只影响 config 目录」）。</p>
+     *
+     * <p>返回 {@code null} 表示「按老行为处理」：清单里没有这个字段
+     * （老服务端）或规则不是 config。返回空列表表示「白名单配了但一条都没有」，
+     * 语义是**不同步任何 config**，与 null 相反。</p>
+     */
+    static List<String> configWhitelistFor(DirRule rule, Manifest manifest) {
+        if (rule == null || manifest == null || manifest.configWhitelist == null) {
+            return null;
+        }
+        String path = rule.path == null ? "" : rule.path.replace('\\', '/');
+        if (!path.equals("config") && !path.startsWith("config/")) {
+            return null;
+        }
+        return manifest.configWhitelist;
+    }
+
+    /** 白名单内但库里没有的本地文件：保留不动，只留一行 WARN 让人知道它没被同步。 */
+    private static void logServerMissingWhitelistEntries(List<ActionEntry> plan, AgentLog log, SyncReport report) {
+        for (ActionEntry entry : plan) {
+            if (entry != null && entry.action == EAction.SKIP && "server-missing".equals(entry.reason)) {
+                String message = "库中无此白名单文件：" + entry.path + "（本地保留，不删除）";
+                log.warn(message);
+                if (report != null) {
+                    report.addWarning(message);
+                }
+            }
+        }
+    }
+
+    /** 执行前把计划里要覆盖的 config 文件的旧内容读进内存（只读，不动文件）。 */
+    private static Map<String, byte[]> snapshotConfigBytes(Path instance, List<ActionEntry> plan, AgentLog log) {
+        Map<String, byte[]> before = new LinkedHashMap<>();
+        for (ActionEntry entry : plan) {
+            if (entry == null || entry.action != EAction.DOWNLOAD) {
+                continue;
+            }
+            try {
+                Path target = resolveLocal(instance, entry.path);
+                if (target != null && Files.isRegularFile(target)) {
+                    before.put(entry.path, Files.readAllBytes(target));
+                }
+            } catch (RuntimeException | IOException e) {
+                log.warn("读取本地配置旧内容失败，跳过键级比较：" + entry.path + "（" + e + "）");
+            }
+        }
+        return before;
+    }
+
+    /**
+     * 覆盖完成后算键级差异，记进报告：日志与摘要里的
+     * {@code UsageMultiplier: 1.0 -> 0.5} 就来自这里。
+     *
+     * <p>口径与 {@link CfgDiff} 一致（= 服务端 {@code cfgdiff.ts}）。本地原本没有这个文件
+     * 或文件是二进制/非 UTF-8 时不做键级比较，只算整文件覆盖——编造键差异比不报更糟。</p>
+     */
+    private static void recordConfigKeyChanges(SyncReport report, Path instance,
+                                               Map<String, byte[]> before, List<ActionEntry> plan,
+                                               AgentLog log) {
+        if (report == null) {
+            return;
+        }
+        for (ActionEntry entry : plan) {
+            if (entry == null || entry.action != EAction.DOWNLOAD) {
+                continue;
+            }
+            byte[] oldBytes = before.get(entry.path);
+            if (oldBytes == null) {
+                // 本地原本没有：新增文件，没有「旧值 → 新值」可比。
+                continue;
+            }
+            byte[] newBytes;
+            try {
+                Path target = resolveLocal(instance, entry.path);
+                if (target == null || !Files.isRegularFile(target)) {
+                    continue;
+                }
+                newBytes = Files.readAllBytes(target);
+            } catch (RuntimeException | IOException e) {
+                log.warn("读取落地后的配置失败，跳过键级比较：" + entry.path + "（" + e + "）");
+                continue;
+            }
+            if (Arrays.equals(oldBytes, newBytes)) {
+                continue;
+            }
+            List<CfgDiff.Change> changes = CfgDiff.diffText(oldBytes, newBytes);
+            if (changes == null || changes.isEmpty()) {
+                continue;
+            }
+            for (CfgDiff.Change change : changes) {
+                report.addKeyChange(entry.path, change.key, change.oldValue, change.newValue);
+            }
+        }
     }
 
     /**

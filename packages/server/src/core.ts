@@ -46,6 +46,11 @@ export interface Manifest {
   pack?: PackInfo;
   /** v0.4：服务端版本，便于 agent 判断是否该自更新。 */
   serverVersion?: string;
+  /**
+   * WO-09：config 同步白名单（相对 config 目录）。**字段不存在 = 老行为**
+   * （config 整目录照旧）；存在（含空数组）时客户端只处理命中的文件。
+   */
+  configWhitelist?: string[];
 }
 
 interface UnionRule {
@@ -168,6 +173,8 @@ export class SyncCore {
   private manifestPaths = new Map<string, Set<string>>();
   private allPaths = new Set<string>();
   private pack: PackInfo = {};
+  /** WO-09：当前生效的 config 白名单（`undefined` = 没配置，老行为）。 */
+  private whitelist: string[] | undefined;
 
   constructor(cfg: ServerConfig) {
     this.cfg = cfg;
@@ -179,6 +186,8 @@ export class SyncCore {
     this.snapshotKeep = Number.isFinite(keep) ? Math.max(1, keep) : DEFAULT_SNAPSHOT_KEEP;
     this.token = resolveToken(cfg);
     this.pack = cfg.pack ?? {};
+    // WO-09：配置文件里的白名单先打底，管理台（meta.json）的值由 buildApp 覆盖。
+    this.whitelist = Array.isArray(cfg.configWhitelist) ? [...cfg.configWhitelist] : undefined;
 
     fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
     fs.mkdirSync(this.snapshotDir, { recursive: true });
@@ -365,6 +374,21 @@ export class SyncCore {
     return this.packInfo();
   }
 
+  // ---- config 同步白名单（WO-09）----
+  /**
+   * 当前生效的白名单：`undefined` = 没配置（老行为，config 整目录照旧）。
+   * 每次取都读一遍 cfg，管理台 PUT 之后改 `cfg.configWhitelist` 即可立刻生效。
+   */
+  configWhitelist(): string[] | undefined {
+    return this.whitelist;
+  }
+  /** 管理台改了白名单：只清清单缓存（白名单随清单下发，不需要发版本号）。 */
+  setConfigWhitelist(list: string[] | undefined): string[] | undefined {
+    this.whitelist = Array.isArray(list) ? [...list] : undefined;
+    this.invalidateManifest();
+    return this.configWhitelist();
+  }
+
   // ---- 规则 -> 仓库路径 ----
   private ruleRepoPath(entry: DirRule, profile: string): string {
     const relDir = normPosix(entry.path);
@@ -505,6 +529,9 @@ export class SyncCore {
       serverVersion: SERVER_VERSION,
     };
     if (this.pack && Object.keys(this.pack).length) manifest.pack = { ...this.pack };
+    // 白名单只在配置过时下发：字段缺失 = 老客户端/老服务端都按「整目录照旧」处理。
+    const whitelist = this.configWhitelist();
+    if (whitelist !== undefined) manifest.configWhitelist = [...whitelist];
     return manifest;
   }
 

@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "com.mcsync"
-version = "0.5.1"
+version = "0.6.0"
 
 repositories {
     mavenCentral()
@@ -24,6 +24,8 @@ tasks.withType(JavaCompile).configureEach {
 
 tasks.withType(Test).configureEach {
     systemProperty "file.encoding", "UTF-8"
+    // 测试里没有真人点按钮：关掉 WO-11 的失败弹窗，免得测试卡在窗口上。
+    systemProperty "gtnh.sync.no-gui", "true"
 }
 
 dependencies {
@@ -31,6 +33,28 @@ dependencies {
 
     testImplementation "org.junit.jupiter:junit-jupiter-api:5.8.2", "org.junit.jupiter:junit-jupiter-params:5.8.2"
     testRuntimeOnly "org.junit.jupiter:junit-jupiter-engine:5.8.2", "com.eclipsesource.minimal-json:minimal-json:0.9.5", "org.junit.platform:junit-platform-launcher"
+}
+
+// WO-12：安装/卸载脚本随包发布，jar 里放一份（assets/），build/dist 再放一份可直接分发的。
+tasks.named("processResources") {
+    from("scripts") {
+        include "*.cmd", "*.ps1"
+        into "assets"
+    }
+}
+
+tasks.register("dist", Copy) {
+    dependsOn tasks.named("shadowJar")
+    from(tasks.named("shadowJar"))
+    from("scripts") {
+        include "*.cmd", "*.ps1"
+    }
+    from("example-agent-config.json")
+    into(layout.buildDirectory.dir("dist"))
+}
+
+tasks.named("assemble") {
+    dependsOn tasks.named("dist")
 }
 
 jar {

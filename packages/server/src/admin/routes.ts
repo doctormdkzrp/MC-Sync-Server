@@ -33,7 +33,10 @@ import { PACK_PRESETS, findPreset } from "./presets.js";
 import { readJarMeta, nameFromFile } from "./jarmeta.js";
 import { McInstance } from "./mcinstance.js";
 import { applyInbound, scanInbound } from "./inbound.js";
+import { diffCfg, decodeText } from "./cfgdiff.js";
+import { groupWhitelist, matchesAny, normalizeWhitelist } from "../whitelist.js";
 import { installScript, prelaunchScript } from "../templates.js";
+import { posixInstallScript, prelaunchWrapperCmd, windowsInstallScript } from "./agentSetup.js";
 import { clientIpOf, requestPathname, safeEqual } from "../netutil.js";
 
 const COOKIE = "mcsync_admin";
@@ -830,6 +833,120 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       return { ok: true, historyId: history?.id ?? null, pushed };
     });
 
+    // ---- config 同步白名单（WO-09） ----
+    /**
+     * 白名单元素是相对 config/ 的路径，允许 `*` 通配一层文件名。
+     * 三态：管理台没设过（null）→ 用配置文件里的值；两处都没有 → 老行为（整目录）。
+     */
+    const whitelistPayload = () => {
+      const fromAdmin = store.configWhitelist();
+      const effective = store.effectiveConfigWhitelist(cfg.configWhitelist);
+      const source = fromAdmin !== null ? "admin" : cfg.configWhitelist !== undefined ? "config" : "default";
+      const list = effective ?? [];
+      return {
+        whitelist: list,
+        effective: list,
+        source,
+        configured: effective !== undefined,
+        groups: groupWhitelist(list),
+      };
+    };
+
+    scope.get("/api/config/whitelist", async () => whitelistPayload());
+
+    scope.put("/api/config/whitelist", async (request, reply) => {
+      const body = (request.body ?? {}) as { whitelist?: unknown };
+      // 显式传 null = 恢复「跟随配置文件」；传数组（含空）才落到管理台。
+      if (body.whitelist === null) {
+        store.setConfigWhitelist(null);
+        core.setConfigWhitelist(cfg.configWhitelist);
+        core.bumpVersion("config-whitelist");
+        return { ok: true, ...whitelistPayload() };
+      }
+      const checked = normalizeWhitelist(body.whitelist);
+      if (checked.errors.length) {
+        return reply.code(400).send({ error: "白名单里有不合法条目", errors: checked.errors });
+      }
+      store.setConfigWhitelist(checked.list);
+      core.setConfigWhitelist(checked.list);
+      // 白名单变了，清单内容跟着变，客户端必须看到新版本
+      core.bumpVersion("config-whitelist");
+      return { ok: true, ...whitelistPayload() };
+    });
+
+    /**
+     * 批量灌白名单：`seed-whitelist.mjs` 从 apply_config.py 提出文件清单后打到这里。
+     * 缺省合并进现有白名单（反复灌不会丢东西）；replace:true 才整份替换。
+     */
+    scope.post("/api/config/whitelist/seed", async (request, reply) => {
+      const body = (request.body ?? {}) as { entries?: unknown; replace?: boolean };
+      const raw = Array.isArray(body.entries) ? body.entries : [];
+      if (!raw.length) return reply.code(400).send({ error: "entries 不能为空" });
+      const checked = normalizeWhitelist(raw);
+      if (checked.errors.length) {
+        return reply.code(400).send({ error: "白名单里有不合法条目", errors: checked.errors });
+      }
+      const merged = body.replace ? checked.list : [...new Set([...(store.effectiveConfigWhitelist(cfg.configWhitelist) ?? []), ...checked.list])].sort();
+      const finalChecked = normalizeWhitelist(merged);
+      store.setConfigWhitelist(finalChecked.list);
+      core.setConfigWhitelist(finalChecked.list);
+      core.bumpVersion("config-whitelist");
+      return { ok: true, added: checked.list.length, ...whitelistPayload() };
+    });
+
+    /**
+     * 单个 config 文件的键级差异：仓库版（会下发的那份）→ 实例上的当前值。
+     * 只认白名单内、且两边都是 UTF-8 文本的文件；二进制只报「整文件覆盖」。
+     */
+    scope.get("/api/config/diff", async (request, reply) => {
+      const q = (request.query ?? {}) as { path?: string };
+      const rel = normalizeRel(q.path ?? "");
+      if (!rel || !inConfigDirs(rel)) return reply.code(400).send({ error: "只允许看 config 目录" });
+      const slash = rel.indexOf("/");
+      const rulePath = slash < 0 ? rel : rel.slice(0, slash);
+      const subRel = slash < 0 ? "" : rel.slice(slash + 1);
+      const repoAbs = resolveWithin(core.repoRoot, rel);
+      if (repoAbs === null) return reply.code(400).send({ error: "非法路径" });
+      const instAbs = instance.instancePathOf(rulePath, subRel);
+      const whitelist = store.effectiveConfigWhitelist(cfg.configWhitelist);
+      if (!fs.existsSync(repoAbs) || fs.statSync(repoAbs).isDirectory()) {
+        return reply.code(404).send({ error: "仓库里没有这个文件" });
+      }
+      const repoBuf = fs.readFileSync(repoAbs);
+      const before = decodeText(repoBuf);
+      const base = {
+        path: rel,
+        inWhitelist: whitelist === undefined ? true : matchesAny(whitelist, subRel),
+        whitelistConfigured: whitelist !== undefined,
+        instancePath: instAbs ?? null,
+        repoSize: repoBuf.length,
+        repoMtime: fs.statSync(repoAbs).mtime.toISOString(),
+      };
+      if (before === null) {
+        return { ...base, binary: true, instanceExists: !!(instAbs && fs.existsSync(instAbs)), changes: [], note: "二进制或非 UTF-8，按整文件覆盖" };
+      }
+      if (!instAbs || !fs.existsSync(instAbs)) {
+        return { ...base, binary: false, instanceExists: false, changes: [], note: "实例上没有这个文件，将整文件写入" };
+      }
+      const instBuf = fs.readFileSync(instAbs);
+      const after = decodeText(instBuf);
+      if (after === null) {
+        return { ...base, binary: true, instanceExists: true, changes: [], note: "实例侧是二进制或非 UTF-8，按整文件覆盖" };
+      }
+      const diff = diffCfg(after, before);
+      return {
+        ...base,
+        binary: false,
+        instanceExists: true,
+        instanceSize: instBuf.length,
+        instanceMtime: fs.statSync(instAbs).mtime.toISOString(),
+        changes: diff.changes,
+        beforeEntries: diff.beforeEntries,
+        afterEntries: diff.afterEntries,
+      };
+    });
+
+
     // ---- 回收站 ----
     const recyclePayload = () => ({
       items: store.recycleList(),
@@ -1067,26 +1184,39 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       return reply.send(fs.createReadStream(p));
     });
 
-    // 预启动脚本 / 安装脚本：免认证（里面只有服务端地址，没有口令）
+    // 预启动脚本 / 安装脚本：免认证（里面只有服务端地址，没有口令）。
+    // WO-12 起：Windows 的预启动脚本换成「启动前命令」包装器，安装脚本默认写 PreLaunchCommand；
+    // -javaagent 接法降级为安装脚本里的 -Mode javaagent 选项。
     const serverUrlOf = (request: FastifyRequest): string => {
       const proto = (request.headers["x-forwarded-proto"] as string) || "http";
       const host = (request.headers["x-forwarded-host"] as string) || request.headers.host || "127.0.0.1:38080";
       return `${proto}://${host}`;
     };
 
-    for (const p of ["/api/agent/prelaunch", "/api/agent/install"]) {
-      scope.get(p, async (request, reply) => {
-        const q = (request.query ?? {}) as { os?: string; serverUrl?: string };
-        const ctx = {
-          serverUrl: q.serverUrl || serverUrlOf(request),
-          packName: core.packInfo().name ?? "",
-        };
-        const body = p.endsWith("prelaunch") ? prelaunchScript(q.os ?? "", ctx) : installScript(q.os ?? "", ctx);
-        reply.header("Content-Type", "text/plain; charset=utf-8");
-        reply.header("Content-Disposition", `inline; filename="${p.split("/").pop()}.txt"`);
-        return reply.send(body);
-      });
-    }
+    const agentScriptCtx = (request: FastifyRequest, q: { os?: string; serverUrl?: string }) => ({
+      serverUrl: q.serverUrl || serverUrlOf(request),
+      packName: core.packInfo().name ?? "",
+    });
+
+    scope.get("/api/agent/prelaunch", async (request, reply) => {
+      const q = (request.query ?? {}) as { os?: string; serverUrl?: string };
+      const ctx = agentScriptCtx(request, q);
+      const os = (q.os ?? "").toLowerCase();
+      const body = os === "windows" || os === "win" ? prelaunchWrapperCmd(ctx) : prelaunchScript(q.os ?? "", ctx);
+      reply.header("Content-Type", "text/plain; charset=utf-8");
+      reply.header("Content-Disposition", 'inline; filename="prelaunch.txt"');
+      return reply.send(body);
+    });
+
+    scope.get("/api/agent/install", async (request, reply) => {
+      const q = (request.query ?? {}) as { os?: string; serverUrl?: string };
+      const ctx = agentScriptCtx(request, q);
+      const os = (q.os ?? "").toLowerCase();
+      const body = os === "windows" || os === "win" || os === "ps1" ? windowsInstallScript(ctx) : posixInstallScript(ctx);
+      reply.header("Content-Type", "text/plain; charset=utf-8");
+      reply.header("Content-Disposition", 'inline; filename="install-agent.txt"');
+      return reply.send(body);
+    });
 
     // ---- 修改管理台口令 ----
     scope.post("/api/admin/token", async (request, reply) => {

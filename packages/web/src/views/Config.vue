@@ -59,14 +59,14 @@
           <span v-if="active" class="pill gray">{{ fmtBytes(meta.size) }}</span>
           <span v-if="dirty" class="pill amber">未保存</span>
           <span style="flex: 1"></span>
-          <button class="btn sm" :disabled="!active || readOnly || !dirty || saving" @click="save">
+          <button class="btn sm" :disabled="!active || readOnly || !dirty || saving" @click="() => save(false)">
             {{ saving ? '保存中…' : '保存' }}
           </button>
           <button
             class="btn sm primary"
             :disabled="!active || readOnly || !dirty || saving"
             title="存进权威库，并立刻推到这个服务端实例（省得再去点「同步到 MC 服务端」）"
-            @click="save(true)"
+            @click="() => save(true)"
           >
             {{ saving ? '处理中…' : '保存并推到服务端' }}
           </button>
@@ -175,7 +175,7 @@ import { onBeforeRouteLeave } from 'vue-router'
 import { api } from '../api'
 import { refreshOverview } from '../store'
 import { fmtBytes, fmtTime } from '../format'
-import { confirmBox, fail, ok, toMessage } from '../ui'
+import { confirmBox, fail, ok, toMessage, warn } from '../ui'
 import CodeEditor from '../components/CodeEditor.vue'
 import HistoryDialog from '../components/HistoryDialog.vue'
 import StrategyDialog from '../components/StrategyDialog.vue'
