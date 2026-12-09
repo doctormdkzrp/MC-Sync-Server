@@ -33,7 +33,8 @@ import { readJarMeta, nameFromFile } from "./jarmeta.js";
 import { McInstance } from "./mcinstance.js";
 import { diffCfg, decodeText } from "./cfgdiff.js";
 import { groupWhitelist, matchesAny, normalizeWhitelist } from "../whitelist.js";
-import { installScript, prelaunchScript } from "../templates.js";
+import { prelaunchScript } from "../templates.js";
+import { posixInstallScript, prelaunchWrapperCmd, windowsInstallScript } from "./agentSetup.js";
 import { clientIpOf, requestPathname, safeEqual } from "../netutil.js";
 
 const COOKIE = "mcsync_admin";
@@ -1127,26 +1128,39 @@ export function registerAdmin(app: FastifyInstance, deps: AdminDeps): void {
       return reply.send(fs.createReadStream(p));
     });
 
-    // 预启动脚本 / 安装脚本：免认证（里面只有服务端地址，没有口令）
+    // 预启动脚本 / 安装脚本：免认证（里面只有服务端地址，没有口令）。
+    // WO-12 起：Windows 的预启动脚本换成「启动前命令」包装器，安装脚本默认写 PreLaunchCommand；
+    // -javaagent 接法降级为安装脚本里的 -Mode javaagent 选项。
     const serverUrlOf = (request: FastifyRequest): string => {
       const proto = (request.headers["x-forwarded-proto"] as string) || "http";
       const host = (request.headers["x-forwarded-host"] as string) || request.headers.host || "127.0.0.1:38080";
       return `${proto}://${host}`;
     };
 
-    for (const p of ["/api/agent/prelaunch", "/api/agent/install"]) {
-      scope.get(p, async (request, reply) => {
-        const q = (request.query ?? {}) as { os?: string; serverUrl?: string };
-        const ctx = {
-          serverUrl: q.serverUrl || serverUrlOf(request),
-          packName: core.packInfo().name ?? "",
-        };
-        const body = p.endsWith("prelaunch") ? prelaunchScript(q.os ?? "", ctx) : installScript(q.os ?? "", ctx);
-        reply.header("Content-Type", "text/plain; charset=utf-8");
-        reply.header("Content-Disposition", `inline; filename="${p.split("/").pop()}.txt"`);
-        return reply.send(body);
-      });
-    }
+    const agentScriptCtx = (request: FastifyRequest, q: { os?: string; serverUrl?: string }) => ({
+      serverUrl: q.serverUrl || serverUrlOf(request),
+      packName: core.packInfo().name ?? "",
+    });
+
+    scope.get("/api/agent/prelaunch", async (request, reply) => {
+      const q = (request.query ?? {}) as { os?: string; serverUrl?: string };
+      const ctx = agentScriptCtx(request, q);
+      const os = (q.os ?? "").toLowerCase();
+      const body = os === "windows" || os === "win" ? prelaunchWrapperCmd(ctx) : prelaunchScript(q.os ?? "", ctx);
+      reply.header("Content-Type", "text/plain; charset=utf-8");
+      reply.header("Content-Disposition", 'inline; filename="prelaunch.txt"');
+      return reply.send(body);
+    });
+
+    scope.get("/api/agent/install", async (request, reply) => {
+      const q = (request.query ?? {}) as { os?: string; serverUrl?: string };
+      const ctx = agentScriptCtx(request, q);
+      const os = (q.os ?? "").toLowerCase();
+      const body = os === "windows" || os === "win" || os === "ps1" ? windowsInstallScript(ctx) : posixInstallScript(ctx);
+      reply.header("Content-Type", "text/plain; charset=utf-8");
+      reply.header("Content-Disposition", 'inline; filename="install-agent.txt"');
+      return reply.send(body);
+    });
 
     // ---- 修改管理台口令 ----
     scope.post("/api/admin/token", async (request, reply) => {
