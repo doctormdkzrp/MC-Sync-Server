@@ -376,6 +376,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     );
     const savedPack = store.packInfo();
     if (savedPack && Object.keys(savedPack).length) core.setPackInfo(savedPack);
+    // WO-09：管理台设过的 config 白名单要在发清单前生效（随清单下发给 agent）
+    const savedWhitelist = store.configWhitelist();
+    if (savedWhitelist !== null) core.setConfigWhitelist(savedWhitelist);
   }
 
   const app = buildApp(core, { store, instance, cfg, webDist });

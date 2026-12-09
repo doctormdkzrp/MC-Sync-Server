@@ -82,6 +82,12 @@ export interface McsConfig {
 export interface ServerConfig {
   repo_root: string;
   dirs: DirRule[];
+  /**
+   * WO-09：config 同步白名单（相对 config 目录的路径，允许 `*` 通配一层文件名）。
+   * 缺省（没有这个字段）= 老行为，config 整目录照旧；显式 `[]` = 不同步任何 config。
+   * 管理台改过之后以 meta.json 里的值为准，见 AdminStore.configWhitelist()。
+   */
+  configWhitelist?: string[];
   state_file?: string;
   snapshot_dir?: string;
   snapshot_keep?: number;

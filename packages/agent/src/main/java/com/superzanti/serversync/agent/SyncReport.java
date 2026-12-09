@@ -92,6 +92,8 @@ public final class SyncReport implements SyncRunner.Observer {
     private final List<Change> changes = new ArrayList<>();
     private final List<KeyChange> keyChanges = new ArrayList<>();
     private final List<Failure> failures = new ArrayList<>();
+    /** 不算失败、但值得人知道的事（例如「库中无此白名单文件」），摘要里按 WARN 记。 */
+    private final List<String> warnings = new ArrayList<>();
 
     /** 本轮对齐到的清单版本；0 表示还没拿到。 */
     private long manifestVersion;
@@ -173,6 +175,17 @@ public final class SyncReport implements SyncRunner.Observer {
 
     public synchronized void addFailure(String kind, String path, String detail) {
         failures.add(new Failure(kind, path, detail));
+    }
+
+    /** 记一条「不是失败但要说一声」的提示，进运行日志的 WARN 行。 */
+    public synchronized void addWarning(String message) {
+        if (message != null && !message.isEmpty()) {
+            warnings.add(message);
+        }
+    }
+
+    public synchronized List<String> warnings() {
+        return Collections.unmodifiableList(new ArrayList<>(warnings));
     }
 
     public synchronized List<Change> changes() {

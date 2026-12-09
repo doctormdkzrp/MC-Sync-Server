@@ -19,6 +19,13 @@ public class Manifest {
     public String generated = "";
     public List<DirRule> dirs = new ArrayList<>();
     public List<ManifestFile> files = new ArrayList<>();
+    /**
+     * WO-09：config 同步白名单（相对 config 目录，允许单层 `*`）。
+     *
+     * <p>{@code null}（清单里没有这个字段）= 老行为，config 整目录照旧。
+     * 空列表 = 显式「不同步任何 config」。两者语义相反，别混。</p>
+     */
+    public List<String> configWhitelist = null;
 
     public static Manifest parse(String json) {
         if (json == null) {
@@ -50,6 +57,16 @@ public class Manifest {
                 for (JsonValue entry : filesValue.asArray().values()) {
                     if (entry.isObject()) {
                         manifest.files.add(parseFile(entry.asObject()));
+                    }
+                }
+            }
+            // 字段不存在 ≠ 空数组：前者是「服务端还没这功能」，后者是「一条都不许同步」。
+            JsonValue whitelistValue = root.get("configWhitelist");
+            if (whitelistValue != null && whitelistValue.isArray()) {
+                manifest.configWhitelist = new ArrayList<>();
+                for (JsonValue entry : whitelistValue.asArray().values()) {
+                    if (entry.isString()) {
+                        manifest.configWhitelist.add(entry.asString());
                     }
                 }
             }

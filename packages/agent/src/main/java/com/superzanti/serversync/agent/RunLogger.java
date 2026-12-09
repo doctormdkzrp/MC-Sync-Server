@@ -111,6 +111,10 @@ public final class RunLogger implements AutoCloseable {
         recordChanges(report, SyncReport.CATEGORY_CONFIG, "config");
         int uploaded = report.uploaded();
         info("个人数据上传 " + uploaded + " 个");
+        // 不算失败但要说一声的（例如白名单内、库里没有的本地文件被保留）。
+        for (String warning : report.warnings()) {
+            warn(warning);
+        }
         if (report.failures().isEmpty()) {
             info("失败项：无");
         } else {

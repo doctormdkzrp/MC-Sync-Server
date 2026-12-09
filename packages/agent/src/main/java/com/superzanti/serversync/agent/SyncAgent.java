@@ -1,6 +1,7 @@
 package com.superzanti.serversync.agent;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.instrument.Instrumentation;
 import java.net.URL;
 import java.nio.file.Files;
@@ -8,8 +9,11 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -240,10 +244,21 @@ public class SyncAgent {
             }
             Path dirRoot = resolveLocal(instance, localName);
             List<SyncPlanner.LocalFile> localFiles = listLocalFiles(instance, dirRoot, full, log);
+            List<String> whitelist = configWhitelistFor(rule, manifest);
             List<ActionEntry> plan = SyncPlanner.plan(
-                rule.path, manifest.files, localFiles, config.ignoreGlobs, config.keepGlobs, full);
+                rule.path, manifest.files, localFiles, config.ignoreGlobs, config.keepGlobs, full, whitelist);
             authoritativePlanned += plan.size();
+            if (whitelist != null) {
+                logServerMissingWhitelistEntries(plan, log, report);
+            }
+            // config 覆盖前先留一份本地旧内容，落地后比一次键级差异（WO-09）。
+            Map<String, byte[]> configBefore = whitelist == null || report == null
+                ? null
+                : snapshotConfigBytes(instance, plan, log);
             runner.execute(plan);
+            if (configBefore != null) {
+                recordConfigKeyChanges(report, instance, configBefore, plan, log);
+            }
             // Empty-dir cleanup belongs to authoritative dirs only.
             runner.cleanupEmptyDirs(dirRoot);
             if (runner.isBudgetExceeded()) {
@@ -692,6 +707,105 @@ public class SyncAgent {
             return instance;
         }
         return SafePaths.resolveWithin(instance, relativePosixPath);
+    }
+
+    /**
+     * config 规则该用的白名单：只有 {@code config} 目录（含其下的子目录规则）吃这个开关。
+     *
+     * <p>mods／resourcepacks 等目录必须继续整目录镜像——白名单只管 config，
+     * 拿它去过滤 mods 会漏装 mod（工单明确「只影响 config 目录」）。</p>
+     *
+     * <p>返回 {@code null} 表示「按老行为处理」：清单里没有这个字段
+     * （老服务端）或规则不是 config。返回空列表表示「白名单配了但一条都没有」，
+     * 语义是**不同步任何 config**，与 null 相反。</p>
+     */
+    static List<String> configWhitelistFor(DirRule rule, Manifest manifest) {
+        if (rule == null || manifest == null || manifest.configWhitelist == null) {
+            return null;
+        }
+        String path = rule.path == null ? "" : rule.path.replace('\\', '/');
+        if (!path.equals("config") && !path.startsWith("config/")) {
+            return null;
+        }
+        return manifest.configWhitelist;
+    }
+
+    /** 白名单内但库里没有的本地文件：保留不动，只留一行 WARN 让人知道它没被同步。 */
+    private static void logServerMissingWhitelistEntries(List<ActionEntry> plan, AgentLog log, SyncReport report) {
+        for (ActionEntry entry : plan) {
+            if (entry != null && entry.action == EAction.SKIP && "server-missing".equals(entry.reason)) {
+                String message = "库中无此白名单文件：" + entry.path + "（本地保留，不删除）";
+                log.warn(message);
+                if (report != null) {
+                    report.addWarning(message);
+                }
+            }
+        }
+    }
+
+    /** 执行前把计划里要覆盖的 config 文件的旧内容读进内存（只读，不动文件）。 */
+    private static Map<String, byte[]> snapshotConfigBytes(Path instance, List<ActionEntry> plan, AgentLog log) {
+        Map<String, byte[]> before = new LinkedHashMap<>();
+        for (ActionEntry entry : plan) {
+            if (entry == null || entry.action != EAction.DOWNLOAD) {
+                continue;
+            }
+            try {
+                Path target = resolveLocal(instance, entry.path);
+                if (target != null && Files.isRegularFile(target)) {
+                    before.put(entry.path, Files.readAllBytes(target));
+                }
+            } catch (RuntimeException | IOException e) {
+                log.warn("读取本地配置旧内容失败，跳过键级比较：" + entry.path + "（" + e + "）");
+            }
+        }
+        return before;
+    }
+
+    /**
+     * 覆盖完成后算键级差异，记进报告：日志与摘要里的
+     * {@code UsageMultiplier: 1.0 -> 0.5} 就来自这里。
+     *
+     * <p>口径与 {@link CfgDiff} 一致（= 服务端 {@code cfgdiff.ts}）。本地原本没有这个文件
+     * 或文件是二进制/非 UTF-8 时不做键级比较，只算整文件覆盖——编造键差异比不报更糟。</p>
+     */
+    private static void recordConfigKeyChanges(SyncReport report, Path instance,
+                                               Map<String, byte[]> before, List<ActionEntry> plan,
+                                               AgentLog log) {
+        if (report == null) {
+            return;
+        }
+        for (ActionEntry entry : plan) {
+            if (entry == null || entry.action != EAction.DOWNLOAD) {
+                continue;
+            }
+            byte[] oldBytes = before.get(entry.path);
+            if (oldBytes == null) {
+                // 本地原本没有：新增文件，没有「旧值 → 新值」可比。
+                continue;
+            }
+            byte[] newBytes;
+            try {
+                Path target = resolveLocal(instance, entry.path);
+                if (target == null || !Files.isRegularFile(target)) {
+                    continue;
+                }
+                newBytes = Files.readAllBytes(target);
+            } catch (RuntimeException | IOException e) {
+                log.warn("读取落地后的配置失败，跳过键级比较：" + entry.path + "（" + e + "）");
+                continue;
+            }
+            if (Arrays.equals(oldBytes, newBytes)) {
+                continue;
+            }
+            List<CfgDiff.Change> changes = CfgDiff.diffText(oldBytes, newBytes);
+            if (changes == null || changes.isEmpty()) {
+                continue;
+            }
+            for (CfgDiff.Change change : changes) {
+                report.addKeyChange(entry.path, change.key, change.oldValue, change.newValue);
+            }
+        }
     }
 
     /**
