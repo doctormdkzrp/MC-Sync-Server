@@ -120,6 +120,73 @@ public class RunLoggerTest {
     }
 
     @Test
+    @DisplayName("Exit code line uses a fixed description instead of result.message (WO-14)")
+    void exitCodeUsesFixedDescription(@TempDir Path dir) {
+        SyncReport report = reportWith(141, 400);
+        String text = RunLogger.summaryText(report,
+            SyncResult.of(SyncResult.EXIT_MODS_DELETE_FAILED, "sync done"));
+
+        assertTrue(text.contains("退出码       3：mods 删除失败，游戏会因重复 mod 起不来"), text);
+        assertFalse(text.contains("sync done"), "不能把 CLI 的 message 写进退出码行：" + text);
+    }
+
+    @Test
+    @DisplayName("Every known exit code has its own description; unknown codes fall back to message")
+    void exitCodeDescriptions() {
+        assertEquals("配置或参数错误",
+            RunLogger.exitDescription(SyncResult.of(SyncResult.CONFIG_ERROR, "x")));
+        assertEquals("mods 删除失败，游戏会因重复 mod 起不来",
+            RunLogger.exitDescription(SyncResult.of(SyncResult.EXIT_MODS_DELETE_FAILED, "x")));
+        assertEquals("连不上同步服务",
+            RunLogger.exitDescription(SyncResult.of(SyncResult.EXIT_CONNECT_FAILED, "x")));
+        assertEquals("下载或校验失败",
+            RunLogger.exitDescription(SyncResult.of(SyncResult.EXIT_TRANSFER_FAILED, "x")));
+        assertEquals("服务端版本落后于本机",
+            RunLogger.exitDescription(SyncResult.of(SyncResult.EXIT_SERVER_STALE, "x")));
+        assertEquals("自定义消息", RunLogger.exitDescription(SyncResult.of(9, "自定义消息")));
+    }
+
+    @Test
+    @DisplayName("A mods delete failure writes 未完成（1 项失败）instead of 无变化 (WO-14)")
+    void modsFailureReplacesNoChange(@TempDir Path dir) {
+        SyncReport report = reportWith(141, 400);
+        report.addFailure(SyncReport.FAIL_DELETE, "mods/b.jar", "mods/b.jar 无法删除：文件被占用");
+
+        String text = RunLogger.summaryText(report,
+            SyncResult.of(SyncResult.EXIT_MODS_DELETE_FAILED, "有文件删不掉"));
+        assertTrue(text.contains("mods      未完成（1 项失败）"), text);
+        assertFalse(text.contains("mods      无变化"), "有失败就不能说无变化：" + text);
+        // 失败项明细照旧在末尾列出。
+        assertTrue(text.contains("mods/b.jar 无法删除：文件被占用"), text);
+    }
+
+    @Test
+    @DisplayName("A config failure writes 未完成（1 项失败）on the config line (WO-14)")
+    void configFailureReplacesNoChange(@TempDir Path dir) {
+        SyncReport report = reportWith(141, 400);
+        report.addFailure(SyncReport.FAIL_DOWNLOAD, "config/GregTech.cfg",
+            "config/GregTech.cfg 下载失败，未合并配置项");
+
+        String text = RunLogger.summaryText(report,
+            SyncResult.of(SyncResult.EXIT_TRANSFER_FAILED, "有文件下不下来"));
+        assertTrue(text.contains("config    未完成（1 项失败）"), text);
+        assertFalse(text.contains("config    无变化"), text);
+    }
+
+    @Test
+    @DisplayName("A connection failure (no path) must not be counted as a mods failure")
+    void connectFailureIsNotAttributedToMods(@TempDir Path dir) {
+        SyncReport report = reportWith(0, 1200);
+        report.addFailure(SyncReport.FAIL_CONNECT, "", "未获取清单（无法连接服务端）：refused");
+
+        String text = RunLogger.summaryText(report,
+            SyncResult.of(SyncResult.EXIT_CONNECT_FAILED, "cannot reach server"));
+        assertTrue(text.contains("mods      无变化"), text);
+        assertTrue(text.contains("config    无变化"), text);
+        assertTrue(text.contains("退出码       4：连不上同步服务"), text);
+    }
+
+    @Test
     @DisplayName("recordReport writes counts plus one line per changed file")
     void recordReportSpellsOutCounts(@TempDir Path dir) {
         SyncReport report = reportWith(141, 1500);

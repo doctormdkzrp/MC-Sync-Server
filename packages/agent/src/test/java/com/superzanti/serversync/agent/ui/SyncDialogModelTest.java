@@ -154,6 +154,14 @@ public class SyncDialogModelTest {
     }
 
     @Test
+    @DisplayName("折叠按钮文字随展开状态切换箭头（WO-14）")
+    void toggleLabelSwitchesArrow() {
+        assertEquals("▸ 详情（3 项未同步）", SyncDialogModel.toggleLabel(false, "详情（3 项未同步）"));
+        assertEquals("▾ 详情（3 项未同步）", SyncDialogModel.toggleLabel(true, "详情（3 项未同步）"));
+        assertEquals("▾ 详情", SyncDialogModel.toggleLabel(true, "详情"));
+    }
+
+    @Test
     @DisplayName("无界面降级：标题、原因、详情逐行写 stderr")
     void fallbackPrintsEverything() {
         SyncReport report = new SyncReport();

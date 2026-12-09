@@ -251,7 +251,12 @@ public class CliSyncExitCodeTest {
                 StandardCharsets.UTF_8);
             assertTrue(summaryText.contains("失败项"), summaryText);
             assertTrue(summaryText.contains("无法删除"), summaryText);
-            assertTrue(summaryText.contains("退出码       3"), summaryText);
+            assertTrue(summaryText.contains("mods      未完成（1 项失败）"),
+                "有失败就不能写「无变化」：" + summaryText);
+            assertTrue(summaryText.contains("退出码       3：mods 删除失败，游戏会因重复 mod 起不来"),
+                summaryText);
+            assertFalse(summaryText.contains("sync done"),
+                "退出码描述不能是 CLI 的 message：" + summaryText);
         }
     }
 

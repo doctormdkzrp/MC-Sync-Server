@@ -122,6 +122,8 @@ public final class SyncDialog {
             detailsToggle.setAlignmentX(Component.LEFT_ALIGNMENT);
             detailsToggle.addActionListener(e -> {
                 detailsExpanded = !detailsExpanded;
+                // 只改 detailsExpanded 不重设文字的话，展开后箭头仍是 ▸（WO-14）。
+                detailsToggle.setText(SyncDialogModel.toggleLabel(detailsExpanded, model.detailsLabel()));
                 renderDetails();
                 pack();
             });
@@ -180,7 +182,7 @@ public final class SyncDialog {
             reasonLabel.setText(model.reason());
             hintLabel.setText(model.hint());
             detailsToggle.setVisible(true);
-            detailsToggle.setText((detailsExpanded ? "▾ " : "▸ ") + model.detailsLabel());
+            detailsToggle.setText(SyncDialogModel.toggleLabel(detailsExpanded, model.detailsLabel()));
             continueButton.setText("继续启动");
             retryButton.setVisible(true);
             continueButton.setEnabled(model.continueEnabled());

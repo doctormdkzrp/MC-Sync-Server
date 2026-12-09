@@ -191,6 +191,15 @@ public final class SyncDialogModel {
         return "详情（" + details.size() + " 项未同步）";
     }
 
+    /**
+     * 折叠按钮的完整文字：展开时 `▾`，收起时 `▸`（WO-14）。
+     *
+     * <p>抽成静态方法是为了让箭头能单独断言——Swing 监听里的文字更新不好在无头环境里验。</p>
+     */
+    public static String toggleLabel(boolean expanded, String detailsLabel) {
+        return (expanded ? "▾ " : "▸ ") + detailsLabel;
+    }
+
     /** 界面上直接显示的前 {@link #MAX_VISIBLE_DETAILS} 行。 */
     public List<String> visibleDetails() {
         if (details.size() <= MAX_VISIBLE_DETAILS) {

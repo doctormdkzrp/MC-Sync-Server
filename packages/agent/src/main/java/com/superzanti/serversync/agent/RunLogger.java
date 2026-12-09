@@ -47,6 +47,8 @@ public final class RunLogger implements AutoCloseable {
     private static final String PAD_PERSONAL = "个人数据  ";
     /** 明细行缩进，与段名对齐。 */
     private static final String INDENT = "          ";
+    /** 退出码前的对齐前缀。 */
+    private static final String PAD_EXIT = "退出码       ";
 
     private final Path logFile;
     private final Path summaryFile;
@@ -280,11 +282,61 @@ public final class RunLogger implements AutoCloseable {
             }
         }
         if (result != null && result.exitCode != SyncResult.OK) {
-            out.append("退出码       ").append(result.exitCode)
-                .append(result.message == null || result.message.isEmpty() ? "" : "：" + result.message)
+            out.append(PAD_EXIT).append(result.exitCode)
+                .append("：").append(exitDescription(result))
                 .append(EOL);
         }
         return out.toString();
+    }
+
+    /**
+     * 退出码的固定描述（WO-14）。
+     *
+     * <p>以前直接用 {@code result.message}，命令行 {@code sync} 正常走完时那是 {@code sync done}，
+     * 于是「退出码 3：sync done」自相矛盾——3 明明是删 mod 失败。改按退出码取固定说法，
+     * 没列出的一律回退到 {@code message}（保持原行为）。</p>
+     */
+    static String exitDescription(SyncResult result) {
+        if (result == null) {
+            return "";
+        }
+        switch (result.exitCode) {
+            case SyncResult.CONFIG_ERROR:
+                return "配置或参数错误";
+            case SyncResult.EXIT_MODS_DELETE_FAILED:
+                return "mods 删除失败，游戏会因重复 mod 起不来";
+            case SyncResult.EXIT_CONNECT_FAILED:
+                return "连不上同步服务";
+            case SyncResult.EXIT_TRANSFER_FAILED:
+                return "下载或校验失败";
+            case SyncResult.EXIT_SERVER_STALE:
+                return "服务端版本落后于本机";
+            default:
+                return result.message == null ? "" : result.message;
+        }
+    }
+
+    /**
+     * 某分类下的失败条数（WO-14）。
+     *
+     * <p>{@link SyncReport.Failure} 没有分类字段，按路径前缀判断：{@code mods/} 开头算 mods，
+     * {@code config/} 开头算 config；路径为空或落在别处（连不上、服务端版本落后）两边都不算，
+     * 免得把「连不上服务端」写成「mods 未完成」。</p>
+     */
+    static int failureCount(SyncReport report, String category) {
+        if (report == null) {
+            return 0;
+        }
+        int count = 0;
+        for (SyncReport.Failure failure : report.failures()) {
+            if (failure.path.isEmpty()) {
+                continue;
+            }
+            if (category.equals(SyncReport.categoryOf(failure.path))) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private static String summaryMods(SyncReport report) {
@@ -293,16 +345,21 @@ public final class RunLogger implements AutoCloseable {
         int added = report == null ? 0 : report.count(SyncReport.CATEGORY_MODS, SyncReport.KIND_ADDED);
         int overwritten = report == null
             ? 0 : report.count(SyncReport.CATEGORY_MODS, SyncReport.KIND_OVERWRITTEN);
+        int failed = failureCount(report, SyncReport.CATEGORY_MODS);
         out.append(PAD_MODS);
-        if (deleted == 0 && added == 0 && overwritten == 0) {
+        if (failed > 0) {
+            // 删不掉的 jar 三个计数都是 0，写「无变化」会和下面的失败项打架（WO-14）。
+            out.append("未完成（").append(failed).append(" 项失败）").append(EOL);
+        } else if (deleted == 0 && added == 0 && overwritten == 0) {
             out.append("无变化").append(EOL);
             return out.toString();
+        } else {
+            out.append("删除 ").append(deleted).append(" 个，新增 ").append(added).append(" 个");
+            if (overwritten > 0) {
+                out.append("，覆盖 ").append(overwritten).append(" 个");
+            }
+            out.append(EOL);
         }
-        out.append("删除 ").append(deleted).append(" 个，新增 ").append(added).append(" 个");
-        if (overwritten > 0) {
-            out.append("，覆盖 ").append(overwritten).append(" 个");
-        }
-        out.append(EOL);
         if (report == null) {
             return out.toString();
         }
@@ -323,12 +380,17 @@ public final class RunLogger implements AutoCloseable {
         StringBuilder out = new StringBuilder();
         int files = report == null ? 0 : report.changes(SyncReport.CATEGORY_CONFIG, null).size();
         int keys = report == null ? 0 : report.keyChanges().size();
+        int failed = failureCount(report, SyncReport.CATEGORY_CONFIG);
         out.append(PAD_CONFIG);
-        if (files == 0 && keys == 0) {
+        if (failed > 0) {
+            // 同 mods：有失败就别写「无变化」（WO-14）。
+            out.append("未完成（").append(failed).append(" 项失败）").append(EOL);
+        } else if (files == 0 && keys == 0) {
             out.append("无变化").append(EOL);
             return out.toString();
+        } else {
+            out.append("覆盖 ").append(files).append(" 个文件，改写 ").append(keys).append(" 个配置项").append(EOL);
         }
-        out.append("覆盖 ").append(files).append(" 个文件，改写 ").append(keys).append(" 个配置项").append(EOL);
         if (report == null) {
             return out.toString();
         }

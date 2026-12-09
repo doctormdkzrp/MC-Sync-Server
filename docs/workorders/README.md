@@ -50,6 +50,7 @@ P1 的目标是把这两类事故变成「不可能发生」，不是「尽量�
 | 11 | `WO-11-同步失败弹窗.md` | WO-08 | agent |
 | 12 | `WO-12-Prism集成与安装器.md` | WO-08、WO-11 | agent + 脚本 |
 | 13 | `WO-13-管理台前端重做.md` | WO-09 | 前端（Vue） |
+| 14 | WO-14-文案收口.md | WO-08、WO-11 | agent |
 
 前端页面统一在 WO-13 实现，视觉基准是 `docs/mockups/sync-panel-v1.html`。WO-09 只交付接口，不碰 `packages/web`。
 
