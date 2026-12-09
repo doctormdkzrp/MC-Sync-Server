@@ -110,7 +110,8 @@ public final class RunLogger implements AutoCloseable {
         recordChanges(report, SyncReport.CATEGORY_MODS, "mods");
         recordChanges(report, SyncReport.CATEGORY_CONFIG, "config");
         int uploaded = report.uploaded();
-        info("个人数据上传 " + uploaded + " 个");
+        int uploadFailed = report.uploadFailed();
+        info("个人数据上传 " + uploaded + " 个" + (uploadFailed > 0 ? "，失败 " + uploadFailed + " 个" : ""));
         // 不算失败但要说一声的（例如白名单内、库里没有的本地文件被保留）。
         for (String warning : report.warnings()) {
             warn(warning);
@@ -265,7 +266,12 @@ public final class RunLogger implements AutoCloseable {
         // 「客户端mod」在 agent 侧没有对应概念（清单里没有这个分类），不编数字。
         out.append(PAD_CLIENT).append("无变化").append(EOL);
         int uploaded = report == null ? 0 : report.uploaded();
-        out.append(PAD_PERSONAL).append("上传 ").append(uploaded).append(" 个").append(EOL);
+        int uploadFailed = report == null ? 0 : report.uploadFailed();
+        out.append(PAD_PERSONAL).append("上传 ").append(uploaded).append(" 个");
+        if (uploadFailed > 0) {
+            out.append("，失败 ").append(uploadFailed).append(" 个");
+        }
+        out.append(EOL);
         if (report != null && !report.failures().isEmpty()) {
             out.append("失败项").append(EOL);
             for (SyncReport.Failure failure : report.failures()) {

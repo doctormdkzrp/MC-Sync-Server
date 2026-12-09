@@ -59,6 +59,8 @@ public final class CliArgs {
     public String summaryFile;
     /** {@code --no-gui}：不要弹窗，失败原因只写 stderr（给脚本与无人值守用）。 */
     public boolean noGui;
+    /** {@code --upload-pending}：sync 里先上传上次会话改过的乙类文件，再下载（WO-10）。 */
+    public boolean uploadPending;
     /** init 专用：直接给值，不给就交互/用默认。 */
     public String serverUrl;
     public String instancePath;
@@ -153,6 +155,9 @@ public final class CliArgs {
                     break;
                 case "--no-gui":
                     out.noGui = inlineValue == null || parseBoolean(inlineValue, name, out);
+                    break;
+                case "--upload-pending":
+                    out.uploadPending = inlineValue == null || parseBoolean(inlineValue, name, out);
                     break;
                 case "--server-url":
                     out.serverUrl = valueOf(argv, index, inlineValue, name, out);
@@ -285,6 +290,7 @@ public final class CliArgs {
             "  --log-file <路径>    本次日志，默认 <实例>/.mcsync/logs/sync-<时间戳>.log",
             "  --summary-file <路径> 摘要文件，默认 <实例>/.mcsync/last-sync.txt",
             "  --no-gui             失败时不弹窗，原因只写 stderr",
+            "  --upload-pending     先把上次会话改过的个人数据上传，再下载",
             "",
             "init 追加选项:",
             "  --server-url <url>   --instance <实例目录>   --token <token>",

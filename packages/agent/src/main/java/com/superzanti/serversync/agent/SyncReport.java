@@ -102,6 +102,8 @@ public final class SyncReport implements SyncRunner.Observer {
     /** 乙类上传成功的文件数（WO-10 填，WO-08 恒为 0）。 */
     private int uploaded;
     private boolean dryRun;
+    /** 启动前上传里失败（读不出来 / 没传上去）的文件数（WO-10）。 */
+    private int uploadFailed;
 
     public synchronized void manifest(long version) {
         this.manifestVersion = version;
@@ -125,6 +127,14 @@ public final class SyncReport implements SyncRunner.Observer {
 
     public synchronized int uploaded() {
         return uploaded;
+    }
+
+    public synchronized void uploadFailed(int count) {
+        this.uploadFailed = Math.max(0, count);
+    }
+
+    public synchronized int uploadFailed() {
+        return uploadFailed;
     }
 
     public synchronized void dryRun(boolean value) {

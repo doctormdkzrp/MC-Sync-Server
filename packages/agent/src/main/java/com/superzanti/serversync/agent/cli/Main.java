@@ -210,6 +210,9 @@ public final class Main {
         if (args.profile != null && !args.profile.isEmpty()) {
             config.defaultProfile = args.profile;
         }
+        if (args.uploadPending) {
+            config.uploadPending = true;
+        }
         if (args.instancePath != null && !args.instancePath.isEmpty()) {
             config.instancePath = args.instancePath;
         }

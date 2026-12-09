@@ -221,6 +221,16 @@ public class SyncAgent {
             }
         }
 
+        // WO-10：先把上次会话改过的乙类文件传上去，再开始下载。
+        // 失败只 WARN：上传不阻断启动，也不改退出码。
+        if (config.uploadPending) {
+            PendingUploads.Result upload = PendingUploads.run(current, stateStore, state, log);
+            if (report != null) {
+                report.uploaded(upload.uploaded);
+                report.uploadFailed(upload.failed);
+            }
+        }
+
         long deadline = System.nanoTime() + (long) config.maxSeconds * 1_000_000_000L;
         SyncRunner runner = new SyncRunner(config, log, http, instance, deadline);
         if (report != null) {
