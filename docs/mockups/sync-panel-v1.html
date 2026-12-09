@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>GTNH 同步面板 草图 V1</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #c9d8ef; font: 13px/1.55 "PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif; }
+
+  .app {
+    --bg:#e8f0fe; --panel:#ffffff; --panel2:#f5f9ff; --line:#d3e1f6; --line2:#e7eefb;
+    --ink:#16233a; --ink2:#4b5f80; --ink3:#6d7f9b;
+    --brand:#1e5eff; --brand-weak:#e6eeff;
+    --ok:#0f9d58; --ok-weak:#e7f7ee;
+    --warn:#a97000; --warn-weak:#fff5df;
+    --danger:#d33d3d; --danger-weak:#fdeaea;
+    width: 100%; max-width: 1180px; min-width: 0; height: 760px; display: flex; overflow: hidden; border-radius: 10px;
+    background: var(--bg); color: var(--ink);
+  }
+
+  .rail { width: 196px; flex: 0 0 196px; background: #1e3f72; display: flex; flex-direction: column; }
+  .rail .logo { padding: 18px 16px 14px; font-size: 14px; font-weight: 600; color: #fff; }
+  .rail .logo small { display: block; font-weight: 400; font-size: 11px; color: #a8c0e2; margin-top: 3px; }
+  .nav { padding: 4px 8px; }
+  .nav a { display: flex; align-items: center; gap: 9px; padding: 9px 10px; border-radius: 7px; color: #c4d6ef;
+           cursor: pointer; font-size: 13px; user-select: none; }
+  .nav a:hover { background: #27497e; color: #fff; }
+  .nav a.on { background: #2f5a99; color: #fff; }
+  .nav .ic { width: 16px; text-align: center; opacity: .9; }
+  .nav .cnt { margin-left: auto; font-size: 11px; color: #a8c0e2; }
+  .rail .foot { margin-top: auto; padding: 12px 16px 14px; font-size: 11px; color: #9db6d9; border-top: 1px solid #2b4c80; line-height: 1.7; }
+  .rail .foot b { color: #d3e2f6; font-weight: 500; }
+
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .top { height: 50px; flex: 0 0 50px; background: var(--panel); border-bottom: 1px solid var(--line);
+         display: flex; align-items: center; gap: 10px; padding: 0 16px; }
+  .crumb { font-size: 12px; color: var(--ink3); }
+  .crumb b { color: var(--ink); font-weight: 600; font-size: 13px; }
+  .sp { flex: 1; }
+
+  .pill { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; padding: 2px 8px;
+          border-radius: 999px; background: var(--line2); color: var(--ink2); white-space: nowrap; }
+  .pill.ok { background: var(--ok-weak); color: var(--ok); }
+  .pill.warn { background: var(--warn-weak); color: var(--warn); }
+  .pill.bad { background: var(--danger-weak); color: var(--danger); }
+  .pill.brand { background: var(--brand-weak); color: var(--brand); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+  .btn { font: inherit; font-size: 12px; padding: 5px 12px; border-radius: 6px; cursor: pointer;
+         border: 1px solid var(--line); background: transparent; color: var(--ink); }
+  .btn:hover { border-color: var(--brand); color: var(--brand); }
+  .btn.pri { background: var(--brand); border-color: var(--brand); color: #fff; }
+  .btn.pri:hover { opacity: .9; color: #fff; }
+  .btn.sm { padding: 3px 9px; font-size: 11.5px; }
+
+  .body { flex: 1; overflow: auto; padding: 16px; }
+  .body::-webkit-scrollbar { width: 8px; height: 8px; }
+  .body::-webkit-scrollbar-thumb { background: #c3d4ec; border-radius: 4px; }
+  .body::-webkit-scrollbar-thumb:hover { background: #a9bfe0; }
+  .body::-webkit-scrollbar-track { background: transparent; }
+  .page { display: none; }
+  .page.on { display: block; }
+
+  h2 { font-size: 15px; font-weight: 600; margin-bottom: 2px; }
+  .sub { font-size: 12px; color: var(--ink3); margin-bottom: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 9px; }
+  .card + .card { margin-top: 14px; }
+  .card .hd { display: flex; align-items: center; gap: 8px; padding: 11px 14px; border-bottom: 1px solid var(--line2); }
+  .card .hd b { font-size: 13px; font-weight: 600; }
+  .card .bd { padding: 14px; }
+  .card .bd.tight { padding: 0; }
+
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 13px 14px; }
+  .stat .k { font-size: 11.5px; color: var(--ink3); }
+  .stat .v { font-size: 21px; font-weight: 600; margin-top: 3px; letter-spacing: .2px; }
+  .stat .n { font-size: 11.5px; color: var(--ink3); margin-top: 2px; }
+
+  .line { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line2); }
+  .line:last-child { border-bottom: 0; }
+  .line .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 14px; font-size: 12.5px; border-bottom: 1px solid var(--line2); }
+  th { font-weight: 600; color: var(--ink3); font-size: 11.5px; background: var(--panel2); white-space: nowrap; }
+  tbody tr:hover td { background: var(--panel2); }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.mono { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; color: var(--ink2); }
+  .right { text-align: right; white-space: nowrap; }
+
+  .toolbar { display: flex; align-items: center; gap: 8px; padding: 11px 14px; border-bottom: 1px solid var(--line2); }
+  .field { font: inherit; font-size: 12.5px; padding: 6px 10px; border-radius: 6px;
+           border: 1px solid var(--line); background: var(--panel2); color: var(--ink); outline: none; }
+  .field:focus { border-color: var(--brand); }
+
+  .kdiff { background: var(--panel2); border-top: 1px solid var(--line2); padding: 10px 14px 12px; }
+  .kdiff .kr { display: flex; gap: 10px; font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; padding: 3px 0; }
+  .kdiff .kk { flex: 1; color: var(--ink2); }
+  .kdiff .old { color: var(--danger); }
+  .kdiff .new { color: var(--ok); }
+
+  .grp { border-bottom: 1px solid var(--line2); }
+  .grp:last-child { border-bottom: 0; }
+  .grp .gh { display: flex; align-items: center; gap: 8px; padding: 12px 14px; cursor: pointer; }
+  .grp .gh:hover { background: var(--panel2); }
+  .grp .gh .t { flex: 1; font-weight: 600; font-size: 12.5px; }
+  .grp .gb { display: none; padding: 2px 14px 14px; }
+  .grp.open .gb { display: block; }
+
+  .empty { text-align: center; color: var(--ink3); padding: 30px; font-size: 12.5px; }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+
+  <aside class="rail">
+    <div class="logo">GTNH 同步<small>客户端与服务器文件同步</small></div>
+    <nav class="nav">
+      <a class="on" data-p="overview"><span class="ic">▦</span>总览</a>
+      <a data-p="mods"><span class="ic">▤</span>Mods<span class="cnt">231</span></a>
+      <a data-p="config"><span class="ic">▥</span>同步设置<span class="cnt">103</span></a>
+      <a data-p="settings"><span class="ic">⚙</span>系统</a>
+    </nav>
+    <div class="foot">
+      服务端<br><b>10.9.0.3:38081</b><br>
+      库版本 <b>141</b>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="top">
+      <span class="crumb"><b id="crumb">总览</b></span>
+      <span class="pill ok"><i class="dot"></i>服务正常</span>
+      <span class="sp"></span>
+      <button class="btn">刷新</button>
+      <button class="btn">退出</button>
+    </header>
+
+    <div class="body">
+
+      <!-- ============ 总览 ============ -->
+      <section class="page on" id="p-overview">
+        <h2>总览</h2>
+        <div class="sub">库版本 141 · 2026-12-09 12:24 更新</div>
+
+        <div class="stats">
+          <div class="stat"><div class="k">库版本</div><div class="v">141</div><div class="n">12-09 12:24</div></div>
+          <div class="stat"><div class="k">Mods</div><div class="v">231</div><div class="n">服务端 228 · 客户端专用 3</div></div>
+          <div class="stat"><div class="k">同步配置</div><div class="v">103</div><div class="n">白名单文件</div></div>
+          <div class="stat"><div class="k">客户端</div><div class="v">2</div><div class="n">最近 11:09 在线</div></div>
+        </div>
+
+        <div class="card" style="margin-top:14px">
+          <div class="hd"><b>同步状态</b><span class="sp"></span><span class="pill">点开看差异</span></div>
+          <div class="line">
+            <span class="nm">服务器实例</span>
+            <span class="pill ok"><i class="dot"></i>一致</span>
+            <span class="pill">228 个 mods · 103 个配置</span>
+          </div>
+          <div class="line">
+            <span class="nm">台式机 Fgod</span>
+            <span class="pill warn"><i class="dot"></i>下次启动更新</span>
+            <span class="pill">2 个 mods · 4 个配置</span>
+            <span class="btn sm">看明细</span>
+          </div>
+          <div class="line">
+            <span class="nm">笔记本 Fgod</span>
+            <span class="pill ok"><i class="dot"></i>已同步</span>
+            <span class="pill">库版本 141</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="hd"><b>最近改动</b></div>
+          <div class="line"><span class="pill brand">12-09 12:24</span><span class="nm">GTIT 2.1.41、VisualProspecting 1.5.42-team.1</span><span class="pill">3 个文件</span></div>
+          <div class="line"><span class="pill brand">12-09 12:21</span><span class="nm">GTIT 配置迁移到新格式</span><span class="pill">16 个文件</span></div>
+          <div class="line"><span class="pill brand">12-08 21:17</span><span class="nm">okbackpack 26.12.05.0</span><span class="pill">1 个文件</span></div>
+        </div>
+      </section>
+
+      <!-- ============ Mods ============ -->
+      <section class="page" id="p-mods">
+        <h2>Mods</h2>
+        <div class="sub">服务端 228 个 · 只给客户端 3 个 · 共 231</div>
+        <div class="card">
+          <div class="toolbar">
+            <input class="field" placeholder="搜索文件名" style="width:240px">
+            <select class="field"><option>全部</option><option>只给客户端</option><option>仅服务端</option></select>
+            <span class="sp"></span>
+            <button class="btn pri">上传</button>
+          </div>
+          <table>
+            <thead><tr><th>文件名</th><th>大小</th><th>类型</th><th>更新</th><th class="right">操作</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">gtit-v2.1.41-port-v2-1-41.4+b33cd3e6e1.jar</td><td>5.2 MB</td><td><span class="pill">双端</span></td><td>12-09</td><td class="right"><button class="btn sm">删除</button></td></tr>
+              <tr><td class="mono">miaokatzecore-v1.0.3.jar</td><td>1.6 MB</td><td><span class="pill">双端</span></td><td>12-09</td><td class="right"><button class="btn sm">删除</button></td></tr>
+              <tr><td class="mono">visualprospecting-1.5.42-team.1.jar</td><td>253 KB</td><td><span class="pill">双端</span></td><td>12-09</td><td class="right"><button class="btn sm">删除</button></td></tr>
+              <tr><td class="mono">okbackpack-26.12.05.0-400slots.jar</td><td>2.0 MB</td><td><span class="pill">双端</span></td><td>12-08</td><td class="right"><button class="btn sm">删除</button></td></tr>
+              <tr><td class="mono">journeymap-forge-1.7.10-6.0.9.jar</td><td>6.7 MB</td><td><span class="pill brand">只给客户端</span></td><td>11-26</td><td class="right"><button class="btn sm">删除</button></td></tr>
+              <tr><td class="mono">angelica-2.2.46.jar</td><td>8.9 MB</td><td><span class="pill brand">只给客户端</span></td><td>11-26</td><td class="right"><button class="btn sm">删除</button></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ============ 同步设置 ============ -->
+      <section class="page" id="p-config">
+        <h2>同步设置</h2>
+        <div class="sub">只同步白名单里的 103 个文件，整合包自带的其余 1.8 万个文件不参与</div>
+        <div class="card">
+          <div class="toolbar">
+            <input class="field" placeholder="搜索文件或键名" style="width:260px">
+            <span class="sp"></span>
+            <span class="pill">与服务器一致 99</span>
+            <span class="pill warn">有差异 4</span>
+            <button class="btn pri">添加文件</button>
+          </div>
+          <table>
+            <thead><tr><th>文件</th><th>键数</th><th>最近改动</th><th>状态</th><th class="right"></th></tr></thead>
+            <tbody>
+              <tr class="clickable" onclick="tg(this)">
+                <td class="mono">AppliedEnergistics2/AppliedEnergistics2.cfg</td><td>26</td><td>12-09</td>
+                <td><span class="pill warn">1 项差异</span></td><td class="right"><span class="pill">展开</span></td>
+              </tr>
+              <tr class="kdiff" style="display:none"><td colspan="5">
+                <div class="kr"><span class="kk">UsageMultiplier</span><span class="old">1.0</span><span>→</span><span class="new">0.5</span></div>
+                <div class="kr"><span class="kk">频道机制 obj: 关闭</span><span class="old">true</span><span>→</span><span class="new">true</span></div>
+              </td></tr>
+
+              <tr><td class="mono">StorageDrawers.cfg</td><td>20</td><td>11-30</td><td><span class="pill ok">一致</span></td><td class="right"></td></tr>
+              <tr><td class="mono">GregTech/GregTech.cfg</td><td>142</td><td>11-26</td><td><span class="pill ok">一致</span></td><td class="right"></td></tr>
+              <tr><td class="mono">enderio/EnderIO.cfg</td><td>69</td><td>11-26</td><td><span class="pill ok">一致</span></td><td class="right"></td></tr>
+              <tr><td class="mono">IguanaTinkerTweaks/BlockDefaults.cfg</td><td>9,281</td><td>11-26</td><td><span class="pill ok">一致</span></td><td class="right"></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ============ 系统 ============ -->
+      <section class="page" id="p-settings">
+        <h2>系统</h2>
+        <div class="sub">低频操作收在这里，平时不用打开</div>
+        <div class="card">
+          <div class="grp">
+            <div class="gh" onclick="this.parentNode.classList.toggle('open')">
+              <span class="t">客户端程序</span>
+              <span class="pill ok">0.5.1</span>
+              <span class="pill">2 台客户端</span>
+            </div>
+            <div class="gb">
+              <div class="line" style="padding-left:0;border:0"><span class="nm">当前发布 0.5.1 · 12-01 发布 · 2 台已是最新</span><button class="btn sm">上传新版本</button></div>
+            </div>
+          </div>
+          <div class="grp">
+            <div class="gh" onclick="this.parentNode.classList.toggle('open')">
+              <span class="t">同步规则</span><span class="pill">mods 全镜像 · 配置白名单</span>
+            </div>
+            <div class="gb">
+              <div class="line" style="padding-left:0"><span class="nm">mods</span><span class="pill">全镜像，删除权仅限此目录</span></div>
+              <div class="line" style="padding-left:0"><span class="nm">配置</span><span class="pill">白名单 103 个文件，整文件覆盖</span></div>
+              <div class="line" style="padding-left:0;border:0"><span class="nm">个人数据</span><span class="pill">地图、书签、键位按账号</span></div>
+            </div>
+          </div>
+          <div class="grp">
+            <div class="gh" onclick="this.parentNode.classList.toggle('open')">
+              <span class="t">回收站</span><span class="pill">3 项</span>
+            </div>
+            <div class="gb">
+              <div class="line" style="padding-left:0;border:0"><span class="nm">gtit-v1.8.59-master.3.jar · 12-09 删除</span><button class="btn sm">恢复</button></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</div>
+
+<script>
+  const names = { overview:'总览', mods:'Mods', config:'同步设置', settings:'系统' };
+  document.querySelectorAll('.nav a').forEach(a => {
+    a.onclick = () => {
+      document.querySelectorAll('.nav a').forEach(x => x.classList.remove('on'));
+      a.classList.add('on');
+      document.querySelectorAll('.page').forEach(p => p.classList.remove('on'));
+      document.getElementById('p-' + a.dataset.p).classList.add('on');
+      document.getElementById('crumb').textContent = names[a.dataset.p];
+    };
+  });
+  function tg(tr) {
+    const d = tr.nextElementSibling;
+    if (!d || !d.classList.contains('kdiff')) return;
+    d.style.display = d.style.display === 'none' ? '' : 'none';
+  }
+</script>
+</body>
+</html>

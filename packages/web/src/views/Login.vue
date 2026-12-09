@@ -1,23 +1,21 @@
 <template>
   <div class="login-wrap">
     <div class="login-card">
-      <h1>文件柜管理台</h1>
-      <p class="note" style="margin-bottom: 16px">输入管理台口令登录。</p>
-      <div class="field">
-        <label>口令</label>
-        <el-input
-          v-model="token"
-          type="password"
-          show-password
-          placeholder="管理台口令"
-          size="large"
-          @keyup.enter="submit"
-        />
-      </div>
-      <button class="btn primary" style="width: 100%; padding: 9px" :disabled="busy" @click="submit">
+      <h1>GTNH 同步</h1>
+      <p class="note">输入管理台口令登录。</p>
+      <label>口令</label>
+      <input
+        v-model="token"
+        type="password"
+        class="field"
+        placeholder="管理台口令"
+        style="width: 100%; padding: 8px 10px; margin-bottom: 14px"
+        @keyup.enter="submit"
+      />
+      <button class="btn pri" style="width: 100%; padding: 9px" :disabled="busy" @click="submit">
         {{ busy ? '登录中…' : '登录' }}
       </button>
-      <p v-if="error" class="warn" style="margin-top: 12px">{{ error }}</p>
+      <p v-if="error" class="err">{{ error }}</p>
     </div>
   </div>
 </template>

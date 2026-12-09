@@ -244,6 +244,44 @@ export interface SystemInfo {
   driftWarning?: DriftWarning | null
 }
 
+// ---- 配置白名单：GET/PUT /api/config/whitelist、GET /api/config/diff ----
+
+/** GET /api/config/whitelist（字段名以 docs/ADMIN_API.md 为准） */
+export interface ConfigWhitelist {
+  /** 生效的白名单条目（相对 config 目录的路径） */
+  whitelist: string[]
+  effective?: string[]
+  source?: 'admin' | 'config' | 'default' | string
+  configured?: boolean
+  groups?: Record<string, string[]>
+}
+
+/** 一条键级差异 */
+export interface ConfigDiffEntry {
+  key: string
+  /** 库里的值（null = 库里没有这个键） */
+  before: string | null
+  /** 实例上的值（null = 实例上没有这个键） */
+  after: string | null
+}
+
+/** GET /api/config/diff?path=… */
+export interface ConfigDiff {
+  path: string
+  inWhitelist?: boolean
+  whitelistConfigured?: boolean
+  instancePath?: string
+  repoSize?: number
+  repoMtime?: TimeLike
+  /** 二进制或非 UTF-8：只做整文件覆盖，changes 为空 */
+  binary: boolean
+  instanceExists?: boolean
+  changes: ConfigDiffEntry[]
+  beforeEntries?: number
+  afterEntries?: number
+  note?: string
+}
+
 // ---- 同步到服务端实例：GET /api/sync/preview / POST /api/sync/apply ----
 
 /** 一条目录规则在服务端实例上的差异 */

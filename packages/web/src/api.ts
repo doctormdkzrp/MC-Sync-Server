@@ -4,8 +4,10 @@ import type {
   AdoptResult,
   AgentInfo,
   AgentLatest,
+  ConfigDiff,
   ConfigFile,
   ConfigTreeEntry,
+  ConfigWhitelist,
   DirEntry,
   DirRule,
   HistoryItem,
@@ -176,6 +178,13 @@ export const api = {
       content,
       push,
     }),
+
+  // —— 配置白名单与键级差异（WO-13 同步设置页）——
+  configWhitelist: () => get<ConfigWhitelist>('/config/whitelist'),
+  /** null = 清空面板覆盖、跟随配置文件 */
+  saveConfigWhitelist: (whitelist: string[] | null) =>
+    put<{ ok: boolean } & ConfigWhitelist>('/config/whitelist', { whitelist }),
+  configDiff: (path: string) => get<ConfigDiff>(`/config/diff?path=${q(path)}`),
 
   // —— Config 同步策略：全服统一 / 每人一份 / 按项合并 ——
   configStrategy: () => get<StrategyState>('/config/strategy'),

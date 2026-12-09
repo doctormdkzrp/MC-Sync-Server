@@ -34,3 +34,38 @@
 - mods 删除被文件锁挡住后静默失败，同一个 modid 两份 jar 共存，下次启动 Forge 报重复 mod。
 
 P1 的目标是把这两类事故变成「不可能发生」，不是「尽量少发生」。
+
+# 第二批：同步器（启动前同步）
+
+依据：`docs/需求确认书_同步器_V1.1.md`（NAS 原文 `/opt/data/notes/gtnh-sync/同步器需求确认书_V1.1_20261209.md`）。
+验收：Hermes。
+
+## 顺序（前一张不绿不要开下一张）
+
+| 序 | 工单 | 依赖 | 位置 |
+|---|---|---|---|
+| 8 | `WO-08-启动前sync入口.md` | 无 | agent |
+| 9 | `WO-09-config白名单与键级差异.md` | WO-08 | 服务端 + agent |
+| 10 | `WO-10-启动前上传个人数据.md` | WO-08 | agent |
+| 11 | `WO-11-同步失败弹窗.md` | WO-08 | agent |
+| 12 | `WO-12-Prism集成与安装器.md` | WO-08、WO-11 | agent + 脚本 |
+| 13 | `WO-13-管理台前端重做.md` | WO-09 | 前端（Vue） |
+
+前端页面统一在 WO-13 实现，视觉基准是 `docs/mockups/sync-panel-v1.html`。WO-09 只交付接口，不碰 `packages/web`。
+
+## 第二批全局约束
+
+1. 不改清单协议版本（`protocol` 仍为 2）；新字段只能以缺省值保证向后兼容。
+2. 不改现有规则字段语义（`tier` / `owner` / `mode` / `perAccount` / `exclude` 等）。
+3. 单测必须全绿：服务端 `npm test`、前端 `npm run build`、agent `gradle test`。用例数不少于动工前基线。
+4. 提交信息用 `WO-xx: <一句话>` 前缀，一张工单一个提交，不许 `--force` 推。
+5. 不许动 E3（`/opt/mc-sync`、`/srv/gtnh-sync`、`/etc/mc-sync`）。部署与真机验收由 Hermes 执行。
+6. 不许删已有文档。
+7. 交底口径与第一批相同：改了什么文件、加了几条测试、`npm test` 末行原文、一张工单要求的证据。
+
+## 本期的边界
+
+- 保留现有 agent 的 javaagent 用法不动；同步器与它可以并存。
+- 不改 Prism Launcher 源码。
+- 不做多整合包切换。
+- 丙类内容（txloader、betterquesting、其余整合包原件）一律不碰。
