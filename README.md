@@ -197,7 +197,7 @@ npm start -- --config /opt/mc-sync/config.json
 Prism / MultiMC 的落点是实例设置 → 设置 → Java → JVM 参数，勾掉「使用全局参数」。
 写完后 `instance.cfg` 里会多出 `OverrideJavaArgs=true` 与一条 `JvmArgs=-javaagent:` 开头的值。
 
-这条接法是唯一同时具备「启动前对齐」与「退出时上交」的方式。agent 挂在游戏 JVM 上，
+这条接法在游戏 JVM 内完成启动前对齐与退出时上交。agent 挂在游戏 JVM 上，
 进游戏前跑一次同步，JVM 退出时由 shutdown hook 上交并集档（按键、地图、存档）。
 生命周期跟着游戏进程走，不依赖启动器的预启动命令是否真的被执行。
 
@@ -209,9 +209,19 @@ Prism / MultiMC 的落点是实例设置 → 设置 → Java → JVM 参数，�
 引导壳启动时问服务端版本并替换 agent。断网时用本地那份，任何失败都不拦游戏启动。
 详见 [`packages/agent-bootstrap/README.md`](packages/agent-bootstrap/README.md)。
 
+### 图形化接入器（Windows + Prism）
+
+管理台登录后访问 `GET /api/agent/setup.cmd`，下载 `mcsync-setup.cmd`，双击打开。
+首次运行会复制到 `%LOCALAPPDATA%\MCSync\`，并在桌面、开始菜单创建 `MCSync 同步配置.lnk`。
+
+工具会列出 Prism 实例，一次写好 `PreLaunchCommand` 与 `PostExitCommand`（启动前同步、退出后只上传），
+也支持「临时停用同步」「恢复同步」「修复接线」「查看状态」。
+游戏目录取 `<实例>\.minecraft`（不存在时用实例目录）；已有 `<实例>\.mcsync\agent-config.json` 时沿用旧布局。
+`instance.cfg` 写前备份为 `.bak-mcsync-<时间戳>`，写后回读校验，失败自动恢复。
+
 管理台 Agent 包页为每台机器生成安装脚本，脚本正文由服务端生成，可复制或下载为文件。
 下载文件名是 `install-agent.ps1` / `install-agent.sh`。
-安装脚本目前只落预启动命令这一条路：它下载 agent jar 与配置，再放一个预启动脚本，
+旧的 `install-agent.ps1` / `install-agent.sh` 脚本目前只落预启动命令这一条路：它下载 agent jar 与配置，再放一个预启动脚本，
 并在输出末尾提示去启动器里填预启动命令。它不改 `instance.cfg`，也不会自动加 `-javaagent`。
 要走 `-javaagent`，按上面几行手改 JVM 参数。
 
@@ -219,7 +229,7 @@ Prism / MultiMC 的落点是实例设置 → 设置 → Java → JVM 参数，�
 
 启动器不给改 JVM 参数时，agent 也可以当普通程序调用，挂到启动器的启动前命令里。
 这条接法只做对齐，不做上交：`sync` 跑完即退出进程，不注册 shutdown hook，
-按键、地图、存档不会传回服务端。需要上交时用上面的 `-javaagent`。
+按键、地图、存档不会传回服务端。需要上交时用上面的 `-javaagent`，或图形化接入器写入的 `PostExitCommand`。
 
 ```bash
 java -jar gtnh-sync-agent.jar <命令> [选项]

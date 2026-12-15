@@ -6,7 +6,7 @@
 
 除少数公开端点外，所有 `/api/*` 都需要带 cookie `mcsync_admin`。
 
-公开端点按完整路径精确匹配，不带前缀放行：`POST /api/login`、`POST /api/logout`、`GET /api/session`、`GET /api/agent/version`、`GET /api/agent/latest.jar`、`GET /api/agent/prelaunch`、`GET /api/agent/install`。
+公开端点按完整路径精确匹配，不带前缀放行：`POST /api/login`、`POST /api/logout`、`GET /api/session`、`GET /api/agent/version`、`GET /api/agent/latest.jar`、`GET /api/agent/prelaunch`、`GET /api/agent/install`、`GET /api/agent/setup.ps1`。
 
 cookie 值是口令的 HMAC-SHA256，不是口令本身。客户端不需要计算，登录后由浏览器自动携带。
 
@@ -591,6 +591,8 @@ Content-Type: application/json
 | GET | `/api/agent/latest.jar` | 无 | 最新包字节 |
 | GET | `/api/agent/prelaunch?os=&serverUrl=` | 无 | 预启动脚本 |
 | GET | `/api/agent/install?os=&serverUrl=` | 无 | 安装脚本 |
+| GET | `/api/agent/setup.ps1` | 无 | 接入器 PowerShell 主体（不含令牌） |
+| GET | `/api/agent/setup.cmd` | 需要 | 带服务地址与提交令牌的接入器 cmd，下载为 `mcsync-setup.cmd` |
 | GET | `/api/agent` | 需要 | 最新包与客户端列表 |
 | GET | `/api/agent/clients` | 需要 | 客户端列表 |
 | DELETE | `/api/agent/clients/:machine` | 需要 | 删一台机器的记录 |

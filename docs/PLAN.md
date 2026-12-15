@@ -147,4 +147,4 @@
 
 - [x] WO-15：启动前 `--upload-pending` 上传后刷新清单再规划校验，首次同步即以退出码 0 结束
 - [x] WO-16：agent 0.6.2，`sync --upload-only` + `mcsync-postexit.cmd` + `PostExitCommand`；退出后立即上传，下次启动兜底
-- [ ] WO-17：接入器持久入口与停用恢复（Prism 实例一键装/停用/查看状态）
+- [x] WO-17：接入器持久入口与停用恢复（Prism 实例一键装/停用/查看状态）

@@ -8,6 +8,7 @@
 
 - 客户端 `sync --upload-only`：退出游戏后只上传本轮改过的个人数据，不下载、不删除、不合并；结果写 `.mcsync/last-upload.txt`，不覆盖 `last-sync.txt`。
 - 接入器新增 `mcsync-postexit.cmd` 模板与 `PostExitCommand` 写入；启动前 `--upload-pending` 继续作为兜底。
+- 客户端接入器改为可反复打开的 PowerShell 工具（`mcsync-setup.cmd` + `mcsync-setup.ps1`）：首次双击复制到 `%LOCALAPPDATA%\MCSync` 并创建桌面、开始菜单快捷方式，弹窗枚举 Prism 实例；支持安装/修复 `PreLaunchCommand` 与 `PostExitCommand`、临时停用/恢复同步、查看状态。已有 `agent-config.json` 不覆盖，旧布局 `<实例>\.mcsync\agent-config.json` 自动沿用。
 
 ### 修复
 

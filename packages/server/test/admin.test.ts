@@ -1196,24 +1196,25 @@ test("一键接入的 .ps1 公开可取、带 BOM、不含提交令牌", async (
   // 带 BOM：PowerShell 5.1 读 UTF-8 无 BOM 会按 CP936 解码，中文乱码且语法报错
   assert.equal(body.charCodeAt(0), 0xfeff);
   assert.match(body, /PrismLauncher/);
-  assert.match(body, /-javaagent/);
   assert.match(body, /\.minecraft/);
   assert.ok(!body.includes("submit-token"), "公开脚本里不能出现提交令牌");
+  // WO-17：持久入口 + 停用恢复；新流程不再写 -javaagent
+  assert.ok(body.includes("MCSync"), "固定目录名");
+  assert.ok(body.includes("mcsync-prelaunch.cmd"), "启动前包装器");
+  assert.ok(body.includes("mcsync-postexit.cmd"), "退出后包装器");
+  assert.ok(body.includes("OverrideCommands"), "要写 OverrideCommands");
+  assert.ok(body.includes("mcsync-disabled.json"), "停用标记");
+  assert.ok(body.includes("当前没有停用记录"), "恢复时的提示");
+  assert.ok(body.includes("MCSync 同步配置.lnk"), "快捷方式名");
+  assert.ok(body.includes("--upload-pending"), "启动前模板");
+  assert.ok(body.includes("--upload-only"), "退出后模板");
   // Prism 的 INI 会把反斜杠当转义吃掉，instance.cfg 里必须写正斜杠
-  assert.ok(body.includes("$posixJar"), "instance.cfg 里的路径要转成正斜杠");
+  assert.ok(body.includes("$posixAgent"), "instance.cfg 里的路径要转成正斜杠");
   // 继承已有配置里的 keepGlobs / accounts —— 丢了会删错文件（2026-11-26 删过 279 个）
-  assert.ok(body.includes("if ($carry)"), "要继承已有配置");
-  // JvmArgs / OverrideJavaArgs 必须落在 [General] 段：老实现追加到文件末尾，落进 [UI] 段等于没写
-  assert.ok(body.includes("$generalIdx"), "[General] 段定位");
-  assert.ok(body.includes("$body[$i].Trim() -eq '[General]'"), "[General] 段定位");
-  assert.ok(body.includes("$stray"), "写完要回读校验段归属");
-  assert.ok(!body.includes("$out.Add('JvmArgs=' + $newJvm)\n  [System.IO.File]::WriteAllLines"), "不许再追加到文件末尾");
-  // 自更新壳：脚本必须自己装壳并指向壳，否则每台新机器都要手工换 jar
-  assert.ok(body.includes("gtnh-sync-bootstrap.jar"), "要装自更新壳");
-  assert.ok(body.includes("$bootB64 = @'"), "壳要以内嵌 base64 提供（服务端没有壳的下载端点）");
-  assert.ok(body.includes("$bootOk"), "壳写完要校验");
-  assert.ok(/if \(\$posixBoot -match/.test(body), "-javaagent 默认指向壳");
-  assert.ok(body.includes("回退为直接挂 agent"), "壳失败要回退到裸 agent");
+  assert.ok(body.includes("已有配置，保持不覆盖"), "已有 agent-config.json 不能覆盖");
+  // 写前备份 + 写后按段回读校验
+  assert.ok(body.includes("bak-mcsync-"), "写前要备份 instance.cfg");
+  assert.ok(body.includes("写后校验失败"), "校验失败要还原并报错");
 });
 
 test("一键接入的 .cmd 必须登录；内容含服务端地址与提交令牌，并指向 .ps1", async () => {

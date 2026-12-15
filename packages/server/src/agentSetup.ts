@@ -1,11 +1,11 @@
 /**
  * 客户端「一键接入」脚本。
  *
- * 形态（2026-11-25 与需求方定稿）：Windows 上给的是**一个 .cmd**，双击就行。
- *  - `setupCmd()` 生成 .cmd：内含服务端地址与提交令牌，负责把 `setupPs1()` 落到 %TEMP% 再执行。
- *    因为要带令牌，这个端点**必须登录**（管理台下载），不是公开端点。
- *  - `setupPs1()` 生成 PowerShell 主体：枚举 Prism 实例 → 弹窗选一个 → 装 jar 与配置 →
- *    把 -javaagent 追加进 instance.cfg。**不含任何口令**，所以走公开端点，.cmd 通过参数传令牌。
+ * 形态（2026-11-25 与需求方定稿，WO-17 改造）：
+ *  - `setupCmd()` 生成 .cmd：内含服务端地址与提交令牌，负责把自身与 `setupPs1()` 落到
+ *    `%LOCALAPPDATA%\MCSync\` 固定目录再执行。因为要带令牌，这个端点**必须登录**（管理台下载）。
+ *  - `setupPs1()` 生成 PowerShell 主体：枚举 Prism 实例 → 弹窗选一个 → 安装/修复接线、
+ *    临时停用、恢复同步、查看状态。**不含任何口令**，所以走公开端点，.cmd 通过参数传令牌。
  *
  * 为什么不像 0.4.0 的 install 脚本那样只给「一行命令」：
  * 那版要人自己 cd 到脚本所在目录、手填到 `.minecraft` 一级的路径、还要把 -javaagent 手抄进启动器。
@@ -15,22 +15,49 @@
  * 所以本文件里的 PS 代码**一律不用 `n 这类转义**，换行一律走 $NL = [Environment]::NewLine。
  */
 
+import { postExitWrapperCmd, prelaunchWrapperCmd } from "./admin/agentSetup.js";
+
+function asciiOnly(text: string): string {
+  return text.replace(/[^\x20-\x7e]/g, "");
+}
+
 export function setupCmd(raw: { serverUrl: string; submitToken: string }): string {
-  const server = (raw.serverUrl || "").replace(/\/+$/, "");
-  const token = (raw.submitToken ?? "").replace(/"/g, "");
+  const server = asciiOnly((raw.serverUrl || "").replace(/\/+$/, "").replace(/["\r\n]/g, ""));
+  const token = asciiOnly((raw.submitToken ?? "").replace(/["\r\n]/g, ""));
   return `@echo off
-setlocal
+setlocal enableextensions
 title Minecraft pack sync - setup
 set "SERVER=${server}"
 set "TOKEN=${token}"
-set "PS1=%TEMP%\\mcsync-setup.ps1"
+set "APPDIR=%LOCALAPPDATA%\\MCSync"
+set "SELF=%~f0"
+set "FIXED=%APPDIR%\\mcsync-setup.cmd"
+set "PS1=%APPDIR%\\mcsync-setup.ps1"
 
 echo.
 echo   Minecraft pack sync - one click setup
 echo   server: %SERVER%
 echo.
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Invoke-WebRequest -UseBasicParsing -Uri '%SERVER%/api/agent/setup.ps1' -OutFile '%PS1%' } catch { Write-Host ('download failed: ' + \$_.Exception.Message) -ForegroundColor Red; exit 1 }"
+if not defined LOCALAPPDATA (
+  echo   LOCALAPPDATA is not set; cannot install to a stable location.
+  pause
+  exit /b 1
+)
+if not exist "%APPDIR%" mkdir "%APPDIR%"
+
+set "FRESH=0"
+if /i not "%SELF%"=="%FIXED%" (
+  set "FRESH=1"
+  copy /y "%SELF%" "%FIXED%" >nul
+)
+
+if "%FRESH%"=="1" goto download_ps1
+if not exist "%PS1%" goto download_ps1
+goto run
+
+:download_ps1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri '%SERVER%/api/agent/setup.ps1' -OutFile '%PS1%' } catch { Write-Host ('download failed: ' + $_.Exception.Message) -ForegroundColor Red; exit 1 }"
 if errorlevel 1 (
   echo.
   echo   Cannot reach the server. Check the network and the address above.
@@ -39,503 +66,698 @@ if errorlevel 1 (
   exit /b 1
 )
 
-powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Server "%SERVER%" -Token "%TOKEN%"
+:run
+powershell -NoProfile -Sta -ExecutionPolicy Bypass -File "%PS1%" -Server "%SERVER%" -Token "%TOKEN%" %*
 set "RC=%ERRORLEVEL%"
-
-del "%PS1%" >nul 2>nul
-echo.
-if "%RC%"=="0" (
-  echo   Done.
-) else (
+if not "%RC%"=="0" (
+  echo.
   echo   Finished with code %RC% - see the message above.
+  pause
 )
-echo.
-pause
 exit /b %RC%
 `;
 }
 
 /** PowerShell 主体。开头带 BOM：PS 5.1 读 UTF-8 无 BOM 文件会按 ANSI(CP936) 解码，中文乱码且会语法报错。 */
 export function setupPs1(): string {
-  return `\ufeff<#
+  const pre = prelaunchWrapperCmd({ serverUrl: "http://127.0.0.1:38080" });
+  const post = postExitWrapperCmd({ serverUrl: "http://127.0.0.1:38080" });
+  return "\ufeff" + String.raw`<#
 ============================================================
-Minecraft 整合包同步 —— 一键接入脚本
+Minecraft 整合包同步 —— 接入器（持久入口 + 停用/恢复）
 由服务端生成，请不要手改；要改去管理台重新下载。
-
-它会做四件事：
-  1. 找到本机的 Prism 启动器实例（读 prismlauncher.cfg，找不到就让你手选）
-  2. 弹一个列表，让你选要接入哪个整合包实例
-  3. 把同步 agent 和配置放进那个实例的 .minecraft\\.mcsync
-  4. 把 -javaagent 追加进该实例的启动参数（原参数保留，先备份）
-
-前提：Prism 启动器要完全退出（它退出时会用内存里的配置覆盖 instance.cfg）。
 ============================================================
 #>
 param(
-  [Parameter(Mandatory = $true)][string]$Server,
-  [Parameter(Mandatory = $true)][string]$Token,
+  [string]$Server = '',
+  [string]$Token = '',
   [switch]$DryRun,
   [switch]$Auto,
-  [string]$Instance = ''
+  [string]$Instance = '',
+  [ValidateSet('gui', 'install', 'disable', 'restore', 'status', 'shortcuts')][string]$Action = 'gui',
+  [string]$InstanceDir = '',
+  [switch]$NoShortcuts
 )
 
 $ErrorActionPreference = 'Stop'
 $NL = [Environment]::NewLine
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Application]::EnableVisualStyles()
+try { Add-Type -AssemblyName System.Windows.Forms } catch {}
+try { Add-Type -AssemblyName System.Drawing } catch {}
+try { Add-Type -AssemblyName System.IO.Compression.FileSystem } catch {}
 
-Write-Host ""
-$script:silent = [bool]($Auto -or $Instance -or $DryRun)
-function Write-Step($m) { Write-Host ""; Write-Host "== $m" -ForegroundColor Cyan }
-function Write-Ok($m) { Write-Host "   OK  $m" -ForegroundColor Green }
-function Write-Warn2($m) { Write-Host "   !!  $m" -ForegroundColor Yellow }
-function Write-Err($m) { Write-Host "   XX  $m" -ForegroundColor Red }
-function Show-Msg($text, $title = '整合包同步') {
-  if ($script:silent) { return }
-  [void][System.Windows.Forms.MessageBox]::Show($text, $title, 'OK', 'Information')
-}
-function Show-Err($text, $title = '整合包同步 - 出错了') {
-  if ($script:silent) { Write-Host $text -ForegroundColor Red; return }
-  [void][System.Windows.Forms.MessageBox]::Show($text, $title, 'OK', 'Error')
+$script:AppDir = ''
+$script:FixedCmd = ''
+if ($env:LOCALAPPDATA) {
+  $script:AppDir = Join-Path $env:LOCALAPPDATA 'MCSync'
+  $script:FixedCmd = Join-Path $script:AppDir 'mcsync-setup.cmd'
 }
 
-# ---------- 1. Prism 必须关闭 ----------
-Write-Step '检查 Prism 启动器是否已退出'
-$prism = Get-Process -Name 'prismlauncher', 'PrismLauncher' -ErrorAction SilentlyContinue
-if ($prism) {
-  if ($DryRun) {
-    Write-Warn2 'Prism 正在运行（DryRun 只读，不拦）'
-  } else {
-    Show-Err ('Prism 启动器还开着。' + $NL + $NL + '请把它完全退出（不是最小化，右键托盘图标退出），再重新双击这个安装器。')
-    exit 3
-  }
-}
-if (-not $prism) { Write-Ok 'Prism 未运行' }
+$script:GuiCombo = $null
+$script:GuiDirs = New-Object System.Collections.Generic.List[string]
+$script:GuiLabel = $null
 
-# ---------- 2. 找 instances 目录 ----------
-Write-Step '查找 Prism 实例目录'
+$script:PreWrapper = @'
+${pre}'@
+$script:PostWrapper = @'
+${post}'@
 
-function Get-InstanceDirs {
-  $out = New-Object System.Collections.Generic.List[string]
-  $cfgs = New-Object System.Collections.Generic.List[string]
-  if ($env:APPDATA) {
-    $cfgs.Add((Join-Path $env:APPDATA 'PrismLauncher\\prismlauncher.cfg'))
-  }
-  if ($env:LOCALAPPDATA) {
-    $cfgs.Add((Join-Path $env:LOCALAPPDATA 'Programs\\PrismLauncher\\prismlauncher.cfg'))
-    $cfgs.Add((Join-Path $env:LOCALAPPDATA 'PrismLauncher\\prismlauncher.cfg'))
-  }
-  $pf = $env:ProgramFiles
-  if ($pf) { $cfgs.Add((Join-Path $pf 'PrismLauncher\\prismlauncher.cfg')) }
+function Write-Step($m) { Write-Host ''; Write-Host ('== ' + $m) -ForegroundColor Cyan }
+function Write-Ok($m) { Write-Host ('   OK  ' + $m) -ForegroundColor Green }
+function Write-Warn2($m) { Write-Host ('   !!  ' + $m) -ForegroundColor Yellow }
+function Write-Err($m) { Write-Host ('   XX  ' + $m) -ForegroundColor Red }
 
-  foreach ($c in $cfgs) {
-    if (-not (Test-Path -LiteralPath $c)) { continue }
-    $m = Select-String -LiteralPath $c -Pattern '^\\s*InstanceDir\\s*=\\s*(.+)$' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($m) {
-      $v = $m.Matches[0].Groups[1].Value.Trim().Trim('"').Trim("'")
-      if ($v) { $out.Add($v) }
-    }
-  }
-  if ($env:APPDATA) { $out.Add((Join-Path $env:APPDATA 'PrismLauncher\\instances')) }
-  foreach ($drv in (Get-PSDrive -PSProvider FileSystem | Select-Object -ExpandProperty Root)) {
-    $out.Add((Join-Path $drv 'PrismLauncher\\instances'))
-    $out.Add((Join-Path $drv 'Program Files\\PrismLauncher\\instances'))
-  }
-  return @($out | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } | Select-Object -Unique)
-}
-
-$instanceDirs = @(Get-InstanceDirs)
-$instances = New-Object System.Collections.Generic.List[object]
-foreach ($d in $instanceDirs) {
-  Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-    $mc = Join-Path $_.FullName '.minecraft'
-    if (Test-Path -LiteralPath (Join-Path $mc 'mods') -PathType Container) {
-      $instances.Add([pscustomobject]@{
-        Name    = $_.Name
-        Dir     = $_.FullName
-        McDir   = $mc
-        InstCfg = (Join-Path $_.FullName 'instance.cfg')
-      })
-    }
-  }
-}
-$instances = @($instances | Sort-Object Name -Unique)
-
-if ($instances.Count -eq 0) {
-  Write-Warn2 '没找到带 mods 目录的 Prism 实例，改为手动选择 .minecraft 目录'
-  $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-  $dlg.Description = '请选到整合包实例里的 .minecraft 目录（里面能看到 mods 文件夹）'
-  if ($dlg.ShowDialog() -ne 'OK') { Show-Err '没有选择目录，已取消。'; exit 2 }
-  $mcDir = $dlg.SelectedPath
-  if (-not (Test-Path -LiteralPath (Join-Path $mcDir 'mods') -PathType Container)) {
-    Show-Err ('选的目录里没有 mods 文件夹：' + $NL + $mcDir + $NL + $NL + '要选到 .minecraft 这一级。')
-    exit 2
-  }
-  $parentDir = Split-Path $mcDir -Parent
-  $instances = @([pscustomobject]@{
-    Name    = (Split-Path $parentDir -Leaf)
-    Dir     = $parentDir
-    McDir   = $mcDir
-    InstCfg = (Join-Path $parentDir 'instance.cfg')
-  })
-} else {
-  Write-Ok ('找到 ' + $instances.Count + ' 个实例')
-}
-
-# ---------- 3. 弹窗选实例 ----------
-Write-Step '选择要接入的整合包实例'
-
-$form = New-Object System.Windows.Forms.Form
-$form.Text = '整合包同步 - 选择实例'
-$form.StartPosition = 'CenterScreen'
-$form.FormBorderStyle = 'FixedDialog'
-$form.MaximizeBox = $false
-$form.MinimizeBox = $false
-$form.ClientSize = New-Object System.Drawing.Size(620, 380)
-$form.TopMost = $true
-
-$lbl = New-Object System.Windows.Forms.Label
-$lbl.Text = '选一个要接入同步的整合包实例，然后点「接入」：'
-$lbl.SetBounds(14, 12, 580, 20)
-$form.Controls.Add($lbl) | Out-Null
-
-$list = New-Object System.Windows.Forms.ListBox
-$list.SetBounds(14, 38, 592, 250)
-$list.Font = New-Object System.Drawing.Font('Segoe UI', 10)
-foreach ($it in $instances) { [void]$list.Items.Add($it.Name) }
-$preferred = $instances | Where-Object { $_.Name -match 'GT|Greg|Horizon' } | Select-Object -First 1
-if ($preferred) { $list.SelectedItem = $preferred.Name } elseif ($instances.Count -gt 0) { $list.SelectedIndex = 0 }
-$form.Controls.Add($list) | Out-Null
-
-$hint = New-Object System.Windows.Forms.Label
-$hint.Text = '会装到该实例的 .minecraft\\.mcsync，并把 -javaagent 加进启动参数（原参数保留）。'
-$hint.SetBounds(14, 296, 592, 34)
-$hint.ForeColor = [System.Drawing.Color]::DimGray
-$form.Controls.Add($hint) | Out-Null
-
-$btnOk = New-Object System.Windows.Forms.Button
-$btnOk.Text = '接入'
-$btnOk.SetBounds(424, 336, 84, 30)
-$btnOk.DialogResult = 'OK'
-$form.Controls.Add($btnOk) | Out-Null
-
-$btnCancel = New-Object System.Windows.Forms.Button
-$btnCancel.Text = '取消'
-$btnCancel.SetBounds(522, 336, 84, 30)
-$btnCancel.DialogResult = 'Cancel'
-$form.Controls.Add($btnCancel) | Out-Null
-
-$form.AcceptButton = $btnOk
-$form.CancelButton = $btnCancel
-
-if ($Instance) {
-  $target = $instances | Where-Object { $_.Name -eq $Instance } | Select-Object -First 1
-  if (-not $target) { Write-Err ('没有名为 ' + $Instance + ' 的实例'); exit 2 }
-  Write-Ok ('按名字选中：' + $target.Name)
-} elseif ($Auto) {
-  $target = $instances | Where-Object { $_.Name -match 'GT|Greg|Horizon' } | Select-Object -First 1
-  if (-not $target) { $target = $instances[0] }
-  Write-Ok ('Auto 选中：' + $target.Name)
-} else {
-  if ($form.ShowDialog() -ne 'OK') { Write-Host '已取消。'; exit 0 }
-  if ($list.SelectedIndex -lt 0) { Show-Err '没有选中实例。'; exit 2 }
-  $target = $instances | Where-Object { $_.Name -eq $list.SelectedItem.ToString() } | Select-Object -First 1
-}
-Write-Ok ('选中：' + $target.Name)
-Write-Host ('      ' + $target.McDir) -ForegroundColor DarkGray
-
-# ---------- 4. 装 jar 与配置 ----------
-$agentDir = Join-Path $target.McDir '.mcsync'
-$jarPath = Join-Path $agentDir 'gtnh-sync-agent.jar'
-$cfgPath = Join-Path $agentDir 'agent-config.json'
-$bootPath = Join-Path $agentDir 'gtnh-sync-bootstrap.jar'
-# instance.cfg 里的路径**一律用正斜杠**：Prism 的 INI 读反斜杠会把 \X 当成转义吃掉
-# （2026-11-26 实测：写成反斜杠后 Prism 重写时会变成 E:rismLaunchernstances…，游戏起不来）
-$posixJar = $jarPath -replace '\\\\', '/'
-$posixBoot = $bootPath -replace '\\\\', '/'
-$posixCfg = $cfgPath -replace '\\\\', '/'
-$agentArg = '-javaagent:' + $posixBoot + '=' + $posixCfg
-if ($posixBoot -match '\\s') { $agentArg = '-javaagent:"' + $posixBoot + '=' + $posixCfg + '"' }
-
-# 已有的配置要继承：keepGlobs / ignoreGlobs / accounts / fullCheck 这些是人手工调过的，
-# 用默认值覆盖会直接导致客户端把该留的文件当多余删掉（2026-11-26 就这么删了 279 个文件）。
-$carry = $null
-$carryFrom = ''
-foreach ($cand in @($cfgPath, (Join-Path $target.Dir 'gtnh-sync\\gtnh-sync-agent.json'), (Join-Path $target.Dir 'gtnh-sync\\agent-config.json'))) {
-  if (Test-Path -LiteralPath $cand) {
+function Ensure-Shortcuts {
+  param([switch]$Force)
+  if (-not $script:AppDir) { return }
+  if (-not $script:FixedCmd) { return }
+  $targets = New-Object System.Collections.Generic.List[string]
+  if ($env:USERPROFILE) { [void]$targets.Add((Join-Path $env:USERPROFILE 'Desktop\MCSync 同步配置.lnk')) }
+  if ($env:APPDATA) { [void]$targets.Add((Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\MCSync 同步配置.lnk')) }
+  foreach ($lnk in $targets) {
+    if ((-not $Force) -and (Test-Path -LiteralPath $lnk)) { continue }
     try {
-      $carry = Get-Content -LiteralPath $cand -Raw | ConvertFrom-Json
-      $carryFrom = $cand
-      break
-    } catch { $carry = $null }
+      $dir = Split-Path -Parent $lnk
+      if ($dir -and (-not (Test-Path -LiteralPath $dir))) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+      $sh = New-Object -ComObject WScript.Shell
+      $sc = $sh.CreateShortcut($lnk)
+      $sc.TargetPath = $script:FixedCmd
+      $sc.WorkingDirectory = $script:AppDir
+      $sc.WindowStyle = 1
+      $sc.Description = 'MCSync 同步配置'
+      $sc.Save()
+    } catch {
+      Write-Warn2 ('快捷方式创建失败：' + $_.Exception.Message)
+    }
   }
 }
 
-$oldCfg = Join-Path $target.Dir 'gtnh-sync\\gtnh-sync-agent.json'
-if (Test-Path -LiteralPath $oldCfg) {
-  Write-Warn2 ('检测到旧的 gtnh-sync 安装：' + $oldCfg)
-  Write-Warn2 'keepGlobs / 账号映射会从它继承过来；旧目录不会自动删，接入成功后可手工删掉。'
+function Read-Cfg([string]$path) {
+  $raw = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+  $crlf = ([string][char]13) + ([string][char]10)
+  $eol = [string][char]10
+  if ($raw.Contains($crlf)) { $eol = $crlf }
+  $lines = New-Object System.Collections.Generic.List[string]
+  foreach ($part in [regex]::Split($raw, '\r?\n')) { [void]$lines.Add($part) }
+  if (($lines.Count -gt 0) -and ($lines[$lines.Count - 1] -eq '')) { $lines.RemoveAt($lines.Count - 1) }
+  return @{ Lines = $lines; Eol = $eol }
 }
-if ($carry) { Write-Ok ('继承已有配置：' + $carryFrom) }
 
-if ($DryRun) {
-  Write-Step 'DryRun：只显示计划，不写任何文件'
-  Write-Host ('  实例       ' + $target.Name)
-  Write-Host ('  .minecraft ' + $target.McDir)
-  Write-Host ('  agent 目录 ' + $agentDir)
-  Write-Host ('  启动参数   ' + $agentArg)
+function Save-Cfg($doc, [string]$path) {
+  $text = ($doc.Lines -join $doc.Eol) + $doc.Eol
+  [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Find-Section($lines, [string]$name) {
+  $hdr = '[' + $name + ']'
+  $start = -1
+  for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i].Trim() -eq $hdr) { $start = $i; break }
+  }
+  if ($start -lt 0) { return $null }
+  $end = $lines.Count - 1
+  for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+    $t = $lines[$i].Trim()
+    if ($t.StartsWith('[') -and $t.EndsWith(']')) { $end = $i - 1; break }
+  }
+  return @{ Start = $start; End = $end }
+}
+
+function Get-GeneralLine($lines, [string]$key) {
+  $sec = Find-Section $lines 'General'
+  if ($null -eq $sec) { return '' }
+  $start = $sec['Start']
+  $end = $sec['End']
+  for ($i = $start + 1; $i -le $end; $i++) {
+    $ln = $lines[$i]
+    $eq = $ln.IndexOf('=')
+    if (($eq -gt 0) -and ($ln.Substring(0, $eq).Trim() -eq $key)) { return $ln }
+  }
+  return ''
+}
+
+function Get-IniValue($lines, [string]$key) {
+  $ln = Get-GeneralLine $lines $key
+  if ($ln -eq '') { return $null }
+  $eq = $ln.IndexOf('=')
+  if ($eq -lt 0) { return $null }
+  return $ln.Substring($eq + 1)
+}
+
+function Set-GeneralRawLine($doc, [string]$key, [string]$line) {
+  $lines = $doc.Lines
+  $sec = Find-Section $lines 'General'
+  if ($null -eq $sec) {
+    $lines.Insert(0, $line)
+    $lines.Insert(0, '[General]')
+    return
+  }
+  $start = $sec['Start']
+  $end = $sec['End']
+  $first = -1
+  for ($i = $start + 1; $i -le $end; $i++) {
+    $ln = $lines[$i]
+    $eq = $ln.IndexOf('=')
+    if (($eq -gt 0) -and ($ln.Substring(0, $eq).Trim() -eq $key)) {
+      if ($first -lt 0) { $first = $i }
+      else { $lines.RemoveAt($i); $i = $i - 1; $end = $end - 1 }
+    }
+  }
+  if ($first -ge 0) { $lines[$first] = $line }
+  else { $lines.Insert($start + 1, $line) }
+}
+
+function Set-GeneralKey($doc, [string]$key, [string]$value) {
+  Set-GeneralRawLine $doc $key ($key + '=' + $value)
+}
+
+function Remove-GeneralKey($doc, [string]$key) {
+  $lines = $doc.Lines
+  $sec = Find-Section $lines 'General'
+  if ($null -eq $sec) { return }
+  $start = $sec['Start']
+  $end = $sec['End']
+  for ($i = $end; $i -gt $start; $i--) {
+    $ln = $lines[$i]
+    $eq = $ln.IndexOf('=')
+    if (($eq -gt 0) -and ($ln.Substring(0, $eq).Trim() -eq $key)) {
+      $lines.RemoveAt($i)
+      $end = $end - 1
+    }
+  }
+}
+
+function Get-BackupPath([string]$cfgPath, [string]$tag) {
+  $stamp = Get-Date -Format 'yyyyMMddHHmmss'
+  $p = $cfgPath + '.bak-mcsync-' + $tag + $stamp
+  $n = 1
+  while (Test-Path -LiteralPath $p) {
+    $p = $cfgPath + '.bak-mcsync-' + $tag + $stamp + '-' + $n
+    $n++
+  }
+  return $p
+}
+
+function Get-JarVersion([string]$p) {
+  if (-not (Test-Path -LiteralPath $p)) { return '' }
+  try {
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($p)
+    try {
+      $e = $zip.GetEntry('META-INF/MANIFEST.MF')
+      if ($null -eq $e) { return 'unknown' }
+      $sr = New-Object System.IO.StreamReader($e.Open())
+      try { $txt = $sr.ReadToEnd() } finally { $sr.Dispose() }
+      foreach ($ln in [regex]::Split($txt, '\r?\n')) {
+        if ($ln -match '^\s*Implementation-Version:\s*(.+)$') { return $Matches[1].Trim() }
+      }
+      return 'unknown'
+    } finally { $zip.Dispose() }
+  } catch {
+    return 'unknown'
+  }
+}
+
+function Resolve-GameDir([string]$instDir) {
+  $legacyCfg = Join-Path (Join-Path $instDir '.mcsync') 'agent-config.json'
+  if (Test-Path -LiteralPath $legacyCfg) { return $instDir }
+  $mc = Join-Path $instDir '.minecraft'
+  if (Test-Path -LiteralPath $mc -PathType Container) { return $mc }
+  return $instDir
+}
+
+function Get-InstanceList {
+  $bases = New-Object System.Collections.Generic.List[string]
+  $cfgPaths = New-Object System.Collections.Generic.List[string]
+  if ($env:APPDATA) { [void]$cfgPaths.Add((Join-Path $env:APPDATA 'PrismLauncher\prismlauncher.cfg')) }
+  if ($env:LOCALAPPDATA) { [void]$cfgPaths.Add((Join-Path $env:LOCALAPPDATA 'PrismLauncher\prismlauncher.cfg')) }
+  foreach ($c in $cfgPaths) {
+    if (-not (Test-Path -LiteralPath $c)) { continue }
+    try {
+      $pathMatches = @(Select-String -LiteralPath $c -Pattern '^\s*InstanceDir\s*=\s*(.+)$' -ErrorAction SilentlyContinue)
+      foreach ($pm in $pathMatches) {
+        $v = $pm.Matches[0].Groups[1].Value.Trim().Trim('"').Trim("'")
+        if ($v) { [void]$bases.Add($v) }
+      }
+    } catch {}
+  }
+  if ($env:APPDATA) { [void]$bases.Add((Join-Path $env:APPDATA 'PrismLauncher\instances')) }
+  $out = New-Object System.Collections.Generic.List[object]
+  $seen = @{}
+  foreach ($b in ($bases | Select-Object -Unique)) {
+    if (-not (Test-Path -LiteralPath $b -PathType Container)) { continue }
+    Get-ChildItem -LiteralPath $b -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+      $cfg = Join-Path $_.FullName 'instance.cfg'
+      if (Test-Path -LiteralPath $cfg -PathType Leaf) {
+        if (-not $seen.ContainsKey($_.FullName)) {
+          $seen[$_.FullName] = $true
+          [void]$out.Add([pscustomobject]@{ Name = $_.Name; Dir = $_.FullName })
+        }
+      }
+    }
+  }
+  return @($out | Sort-Object Name)
+}
+
+function Get-TargetInstance {
+  if ($InstanceDir) { return $InstanceDir }
+  $list = @(Get-InstanceList)
+  if ($list.Count -eq 0) { throw '没有找到 Prism 实例，请用 -InstanceDir 指定实例目录' }
+  if ($Instance) {
+    $hit = $list | Where-Object { $_.Name -eq $Instance } | Select-Object -First 1
+    if ($null -eq $hit) { throw ('没有名为 ' + $Instance + ' 的实例') }
+    return $hit.Dir
+  }
+  $pref = $list | Where-Object { $_.Name -match 'GT|Greg|Horizon' } | Select-Object -First 1
+  if ($pref) { return $pref.Dir }
+  return $list[0].Dir
+}
+
+function Get-StatusText([string]$instDir) {
+  $cfgPath = Join-Path $instDir 'instance.cfg'
+  $gameDir = Resolve-GameDir $instDir
+  $agentDir = Join-Path $gameDir '.mcsync'
+  $jarPath = Join-Path $gameDir 'gtnh-sync-agent.jar'
+  $markerPath = Join-Path $agentDir 'mcsync-disabled.json'
+  $doc = Read-Cfg $cfgPath
+  $jarTxt = '不存在'
+  if (Test-Path -LiteralPath $jarPath) { $jarTxt = '存在（' + (Get-JarVersion $jarPath) + '）' }
+  $pre = Get-IniValue $doc.Lines 'PreLaunchCommand'
+  $post = Get-IniValue $doc.Lines 'PostExitCommand'
+  $ov = Get-IniValue $doc.Lines 'OverrideCommands'
+  if ($null -eq $pre) { $pre = '(未设置)' }
+  if ($null -eq $post) { $post = '(未设置)' }
+  if ($null -eq $ov) { $ov = '(未设置)' }
+  $disabled = '无'
+  if (Test-Path -LiteralPath $markerPath) { $disabled = '有（' + $markerPath + '）' }
+  $lines = @(
+    '实例路径: ' + $instDir
+    '游戏目录: ' + $gameDir
+    'agent 目录: ' + $agentDir
+    'jar: ' + $jarTxt
+    'PreLaunchCommand: ' + $pre
+    'PostExitCommand: ' + $post
+    'OverrideCommands: ' + $ov
+    '停用标记: ' + $disabled
+  )
+  return ($lines -join $NL)
+}
+
+function Invoke-Install([string]$instDir) {
+  if (-not $Server) { throw '缺少 -Server 参数' }
+  $cfgPath = Join-Path $instDir 'instance.cfg'
+  if (-not (Test-Path -LiteralPath $cfgPath)) { throw ('不是 Prism 实例目录（缺少 instance.cfg）：' + $instDir) }
+  $gameDir = Resolve-GameDir $instDir
+  $agentDir = Join-Path $gameDir '.mcsync'
+  $jarPath = Join-Path $gameDir 'gtnh-sync-agent.jar'
+  $agentCfg = Join-Path $agentDir 'agent-config.json'
+  $prePath = Join-Path $agentDir 'mcsync-prelaunch.cmd'
+  $postPath = Join-Path $agentDir 'mcsync-postexit.cmd'
+  $posixAgent = ($agentDir -replace '\\', '/')
+  $preValue = 'cmd /c "' + $posixAgent + '/mcsync-prelaunch.cmd"'
+  $postValue = 'cmd /c "' + $posixAgent + '/mcsync-postexit.cmd"'
+  $server = $Server.TrimEnd('/')
+
+  if ($DryRun) {
+    Write-Step 'DryRun：只显示计划，不写任何文件'
+    Write-Host ('  实例       ' + $instDir)
+    Write-Host ('  游戏目录   ' + $gameDir)
+    Write-Host ('  agent 目录 ' + $agentDir)
+    Write-Host ('  启动前命令 ' + $preValue)
+    Write-Host ('  退出后命令 ' + $postValue)
+    return 'DryRun 完成（未写文件）'
+  }
+
+  Write-Step '安装 / 修复接线'
+  New-Item -ItemType Directory -Force -Path $agentDir | Out-Null
+
+  Write-Step '下载 agent'
+  $remoteVer = $null
+  try {
+    $vr = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri ($server + '/agent/version')
+    $remoteVer = $vr.Content | ConvertFrom-Json
+  } catch { $remoteVer = $null }
+  $needDownload = $true
+  if (Test-Path -LiteralPath $jarPath) {
+    if ($remoteVer -and $remoteVer.sha256) {
+      $sha = [System.Security.Cryptography.SHA256]::Create()
+      $fs = [System.IO.File]::OpenRead($jarPath)
+      try { $h = ([System.BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToLower() }
+      finally { $fs.Dispose(); $sha.Dispose() }
+      if ($h -eq ([string]$remoteVer.sha256).ToLower()) { $needDownload = $false }
+    } elseif ($remoteVer -and $remoteVer.version) {
+      $lv = Get-JarVersion $jarPath
+      if ($lv -and ($lv -ne 'unknown') -and ($lv -eq [string]$remoteVer.version)) { $needDownload = $false }
+    }
+  }
+  if ($needDownload) {
+    $tmp = $jarPath + '.part'
+    try {
+      Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri ($server + '/agent/latest.jar') -OutFile $tmp
+    } catch {
+      if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+      throw ('下载 agent 失败：' + $_.Exception.Message)
+    }
+    if (Test-Path -LiteralPath $jarPath) { Remove-Item -LiteralPath $jarPath -Force }
+    Move-Item -LiteralPath $tmp -Destination $jarPath -Force
+    Write-Ok ('已下载 agent：' + (Get-Item -LiteralPath $jarPath).Length + ' 字节')
+  } else {
+    Write-Ok '已有同版本 agent，跳过下载'
+  }
+
+  [System.IO.File]::WriteAllText($prePath, $script:PreWrapper, (New-Object System.Text.UTF8Encoding($false)))
+  [System.IO.File]::WriteAllText($postPath, $script:PostWrapper, (New-Object System.Text.UTF8Encoding($false)))
+  Write-Ok ('已写包装器：' + $prePath + ' / ' + (Split-Path $postPath -Leaf))
+
+  if (-not (Test-Path -LiteralPath $agentCfg)) {
+    $cfgObj = [ordered]@{
+      serverUrl              = $Server
+      instancePath           = $gameDir
+      submitToken            = $Token
+      defaultProfile         = 'default'
+      maxSeconds             = 300
+      downloadThreads        = 4
+      stateFile              = 'state.json'
+      logFile                = 'agent.log'
+      ignoreGlobs            = @('**/*.disabled', '**/*.part', '**/*.tmp', '**/*.log')
+      keepGlobs              = @('mods/*.jar.disabled')
+      modsBlocking           = $true
+      modsBlockingSeconds    = 300
+      modsBlockingFailClosed = $true
+    }
+    $json = $cfgObj | ConvertTo-Json -Depth 5
+    [System.IO.File]::WriteAllText($agentCfg, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Ok ('已写配置：' + $agentCfg)
+  } else {
+    Write-Ok ('已有配置，保持不覆盖：' + $agentCfg)
+  }
+
+  Write-Step '更新 instance.cfg'
+  $oldText = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
+  $doc = Read-Cfg $cfgPath
+  Set-GeneralKey $doc 'OverrideCommands' 'true'
+  Set-GeneralKey $doc 'PreLaunchCommand' $preValue
+  Set-GeneralKey $doc 'PostExitCommand' $postValue
+  $newText = ($doc.Lines -join $doc.Eol) + $doc.Eol
+  $bak = ''
+  if ($newText -ne $oldText) {
+    $bak = Get-BackupPath $cfgPath ''
+    Copy-Item -LiteralPath $cfgPath -Destination $bak -Force
+    [System.IO.File]::WriteAllText($cfgPath, $newText, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Ok ('已备份：' + (Split-Path $bak -Leaf))
+  } else {
+    Write-Ok '接线未变化，不重复写备份'
+  }
+
+  $doc2 = Read-Cfg $cfgPath
+  $ok = ($null -ne (Get-IniValue $doc2.Lines 'OverrideCommands')) -and
+        ((Get-IniValue $doc2.Lines 'OverrideCommands') -eq 'true') -and
+        ((Get-IniValue $doc2.Lines 'PreLaunchCommand') -eq $preValue) -and
+        ((Get-IniValue $doc2.Lines 'PostExitCommand') -eq $postValue)
+  if (-not $ok) {
+    if ($bak -and (Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $bak -Destination $cfgPath -Force }
+    throw 'instance.cfg 写后校验失败（三个键未正确落在 [General] 段）'
+  }
+
+  $markerPath = Join-Path $agentDir 'mcsync-disabled.json'
+  if (Test-Path -LiteralPath $markerPath) {
+    Remove-Item -LiteralPath $markerPath -Force
+    Write-Ok '已清除停用标记'
+  }
+  return ('接入完成：' + $instDir + $NL + '  游戏目录: ' + $gameDir + $NL + '  agent 目录: ' + $agentDir + $NL + '  启动前命令: ' + $preValue + $NL + '  退出后命令: ' + $postValue)
+}
+
+function Invoke-Disable([string]$instDir) {
+  $cfgPath = Join-Path $instDir 'instance.cfg'
+  if (-not (Test-Path -LiteralPath $cfgPath)) { throw ('不是 Prism 实例目录（缺少 instance.cfg）：' + $instDir) }
+  $gameDir = Resolve-GameDir $instDir
+  $agentDir = Join-Path $gameDir '.mcsync'
+  $markerPath = Join-Path $agentDir 'mcsync-disabled.json'
+  if ($DryRun) {
+    Write-Step 'DryRun：只显示计划，不写任何文件'
+    Write-Host ('  将摘掉 PreLaunchCommand / PostExitCommand 并写标记：' + $markerPath)
+    return 'DryRun 完成（未写文件）'
+  }
+  if (Test-Path -LiteralPath $markerPath) {
+    $doc0 = Read-Cfg $cfgPath
+    $p0 = Get-IniValue $doc0.Lines 'PreLaunchCommand'
+    $q0 = Get-IniValue $doc0.Lines 'PostExitCommand'
+    if ([string]::IsNullOrEmpty($p0) -and [string]::IsNullOrEmpty($q0)) {
+      Write-Ok ('当前已是停用状态，标记保留：' + $markerPath)
+      return ('当前已是停用状态：' + $instDir + $NL + '  标记文件: ' + $markerPath)
+    }
+  }
+  Write-Step '临时停用同步'
+  $doc = Read-Cfg $cfgPath
+  $preLine = Get-GeneralLine $doc.Lines 'PreLaunchCommand'
+  $postLine = Get-GeneralLine $doc.Lines 'PostExitCommand'
+  $bak = Get-BackupPath $cfgPath 'disable-'
+  Copy-Item -LiteralPath $cfgPath -Destination $bak -Force
+  Remove-GeneralKey $doc 'PreLaunchCommand'
+  Remove-GeneralKey $doc 'PostExitCommand'
+  Save-Cfg $doc $cfgPath
+
+  $doc2 = Read-Cfg $cfgPath
+  if (($null -ne (Get-IniValue $doc2.Lines 'PreLaunchCommand')) -or ($null -ne (Get-IniValue $doc2.Lines 'PostExitCommand'))) {
+    Copy-Item -LiteralPath $bak -Destination $cfgPath -Force
+    throw '停用写后校验失败，已还原备份'
+  }
+  if (-not (Test-Path -LiteralPath $agentDir)) { New-Item -ItemType Directory -Force -Path $agentDir | Out-Null }
+  $marker = [ordered]@{
+    disabledAt        = (Get-Date).ToString('o')
+    instanceCfg       = $cfgPath
+    backup            = $bak
+    preLaunchCommand  = $preLine
+    postExitCommand   = $postLine
+  }
+  [System.IO.File]::WriteAllText($markerPath, ($marker | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+  Write-Ok ('已摘掉两条命令，备份：' + (Split-Path $bak -Leaf))
+  Write-Ok ('停用标记：' + $markerPath)
+  return ('已临时停用同步：' + $instDir + $NL + '  标记文件: ' + $markerPath)
+}
+
+function Invoke-Restore([string]$instDir) {
+  $gameDir = Resolve-GameDir $instDir
+  $agentDir = Join-Path $gameDir '.mcsync'
+  $markerPath = Join-Path $agentDir 'mcsync-disabled.json'
+  if (-not (Test-Path -LiteralPath $markerPath)) { throw '当前没有停用记录，可用「安装 / 修复接线」重建命令' }
+  $m = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $cfgPath = [string]$m.instanceCfg
+  if ((-not $cfgPath) -or (-not (Test-Path -LiteralPath $cfgPath))) { $cfgPath = Join-Path $instDir 'instance.cfg' }
+  if ($DryRun) {
+    Write-Step 'DryRun：只显示计划，不写任何文件'
+    Write-Host ('  将恢复：' + $cfgPath)
+    return 'DryRun 完成（未写文件）'
+  }
+  Write-Step '恢复同步'
+  $doc = Read-Cfg $cfgPath
+  $preLine = [string]$m.preLaunchCommand
+  $postLine = [string]$m.postExitCommand
+  if ($preLine) { Set-GeneralRawLine $doc 'PreLaunchCommand' $preLine }
+  if ($postLine) { Set-GeneralRawLine $doc 'PostExitCommand' $postLine }
+  $oldText = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
+  $newText = ($doc.Lines -join $doc.Eol) + $doc.Eol
+  if ($newText -ne $oldText) {
+    [System.IO.File]::WriteAllText($cfgPath, $newText, (New-Object System.Text.UTF8Encoding($false)))
+  }
+  $doc2 = Read-Cfg $cfgPath
+  if ($preLine -and ((Get-GeneralLine $doc2.Lines 'PreLaunchCommand') -ne $preLine)) { throw '恢复 PreLaunchCommand 校验失败，停用标记保留' }
+  if ($postLine -and ((Get-GeneralLine $doc2.Lines 'PostExitCommand') -ne $postLine)) { throw '恢复 PostExitCommand 校验失败，停用标记保留' }
+  Remove-Item -LiteralPath $markerPath -Force
+  Write-Ok '两条命令已恢复，停用标记已删除'
+  return ('已恢复同步：' + $cfgPath)
+}
+
+function Get-GuiInstanceDir {
+  if ($null -eq $script:GuiCombo) { return '' }
+  $i = $script:GuiCombo.SelectedIndex
+  if (($i -lt 0) -or ($i -ge $script:GuiDirs.Count)) { throw '请先选择一个实例' }
+  return $script:GuiDirs[$i]
+}
+
+function Update-GuiStatus {
+  try {
+    $d = Get-GuiInstanceDir
+    if (-not $d) {
+      $script:GuiLabel.Text = '没有找到 Prism 实例。点「浏览...」选择含 instance.cfg 的实例目录。'
+      return
+    }
+    $script:GuiLabel.Text = Get-StatusText $d
+  } catch {
+    $script:GuiLabel.Text = $_.Exception.Message
+  }
+}
+
+function Fill-GuiInstances {
+  if ($null -eq $script:GuiCombo) { return }
+  $script:GuiCombo.Items.Clear()
+  $script:GuiDirs.Clear()
+  $list = @(Get-InstanceList)
+  foreach ($it in $list) {
+    [void]$script:GuiCombo.Items.Add($it.Name)
+    $script:GuiDirs.Add($it.Dir)
+  }
+  if ($script:GuiCombo.Items.Count -gt 0) {
+    $idx = 0
+    $pref = $list | Where-Object { $_.Name -match 'GT|Greg|Horizon' } | Select-Object -First 1
+    if ($pref) {
+      for ($i = 0; $i -lt $script:GuiDirs.Count; $i++) {
+        if ($script:GuiDirs[$i] -eq $pref.Dir) { $idx = $i; break }
+      }
+    }
+    $script:GuiCombo.SelectedIndex = $idx
+  }
+  Update-GuiStatus
+}
+
+function Show-Gui {
+  $form = New-Object System.Windows.Forms.Form
+  $form.Text = 'MCSync 同步配置'
+  $form.StartPosition = 'CenterScreen'
+  $form.FormBorderStyle = 'FixedDialog'
+  $form.MaximizeBox = $false
+  $form.MinimizeBox = $false
+  $form.ClientSize = New-Object System.Drawing.Size(760, 380)
+  $form.TopMost = $true
+
+  $status = New-Object System.Windows.Forms.Label
+  $status.SetBounds(12, 10, 736, 130)
+  $status.Text = '正在读取实例状态...'
+  $status.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+  $form.Controls.Add($status) | Out-Null
+  $script:GuiLabel = $status
+
+  $combo = New-Object System.Windows.Forms.ComboBox
+  $combo.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+  $combo.SetBounds(12, 150, 620, 24)
+  $form.Controls.Add($combo) | Out-Null
+  $script:GuiCombo = $combo
+  $script:GuiDirs = New-Object System.Collections.Generic.List[string]
+
+  $btnBrowse = New-Object System.Windows.Forms.Button
+  $btnBrowse.Text = '浏览...'
+  $btnBrowse.SetBounds(640, 149, 108, 26)
+  $form.Controls.Add($btnBrowse) | Out-Null
+  $btnBrowse.Add_Click({
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = '选择 Prism 实例目录（里面有 instance.cfg）'
+    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+      $p = $dlg.SelectedPath
+      if (-not (Test-Path -LiteralPath (Join-Path $p 'instance.cfg'))) {
+        [void][System.Windows.Forms.MessageBox]::Show('这个目录里没有 instance.cfg，请选实例目录（不是 .minecraft）', 'MCSync')
+      } else {
+        $name = Split-Path $p -Leaf
+        $idx = $script:GuiDirs.IndexOf($p)
+        if ($idx -lt 0) {
+          [void]$script:GuiCombo.Items.Add($name)
+          $script:GuiDirs.Add($p)
+          $idx = $script:GuiDirs.Count - 1
+        }
+        $script:GuiCombo.SelectedIndex = $idx
+        Update-GuiStatus
+      }
+    }
+  })
+
+  $btnInstall = New-Object System.Windows.Forms.Button
+  $btnInstall.Text = '安装 / 修复接线'
+  $btnInstall.SetBounds(12, 194, 138, 34)
+  $form.Controls.Add($btnInstall) | Out-Null
+  $btnInstall.Add_Click({
+    try {
+      $d = Get-GuiInstanceDir
+      $r = Invoke-Install $d
+      Update-GuiStatus
+      [void][System.Windows.Forms.MessageBox]::Show($r, 'MCSync')
+    } catch {
+      Update-GuiStatus
+      [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'MCSync - 出错了', 'OK', 'Error')
+    }
+  })
+
+  $btnDisable = New-Object System.Windows.Forms.Button
+  $btnDisable.Text = '临时停用同步'
+  $btnDisable.SetBounds(160, 194, 138, 34)
+  $form.Controls.Add($btnDisable) | Out-Null
+  $btnDisable.Add_Click({
+    try {
+      $d = Get-GuiInstanceDir
+      $r = Invoke-Disable $d
+      Update-GuiStatus
+      [void][System.Windows.Forms.MessageBox]::Show($r, 'MCSync')
+    } catch {
+      Update-GuiStatus
+      [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'MCSync - 出错了', 'OK', 'Error')
+    }
+  })
+
+  $btnRestore = New-Object System.Windows.Forms.Button
+  $btnRestore.Text = '恢复同步'
+  $btnRestore.SetBounds(308, 194, 138, 34)
+  $form.Controls.Add($btnRestore) | Out-Null
+  $btnRestore.Add_Click({
+    try {
+      $d = Get-GuiInstanceDir
+      $r = Invoke-Restore $d
+      Update-GuiStatus
+      [void][System.Windows.Forms.MessageBox]::Show($r, 'MCSync')
+    } catch {
+      Update-GuiStatus
+      [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'MCSync - 出错了', 'OK', 'Error')
+    }
+  })
+
+  $btnStatus = New-Object System.Windows.Forms.Button
+  $btnStatus.Text = '查看状态'
+  $btnStatus.SetBounds(456, 194, 138, 34)
+  $form.Controls.Add($btnStatus) | Out-Null
+  $btnStatus.Add_Click({ Update-GuiStatus })
+
+  $btnShortcut = New-Object System.Windows.Forms.Button
+  $btnShortcut.Text = '重建快捷方式'
+  $btnShortcut.SetBounds(12, 240, 138, 34)
+  $form.Controls.Add($btnShortcut) | Out-Null
+  $btnShortcut.Add_Click({
+    Ensure-Shortcuts -Force
+    [void][System.Windows.Forms.MessageBox]::Show('快捷方式已重建。', 'MCSync')
+  })
+
+  $btnClose = New-Object System.Windows.Forms.Button
+  $btnClose.Text = '关闭'
+  $btnClose.SetBounds(640, 330, 108, 34)
+  $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+  $form.Controls.Add($btnClose) | Out-Null
+  $form.CancelButton = $btnClose
+
+  $combo.Add_SelectedIndexChanged({ Update-GuiStatus })
+  $form.Add_Shown({ Fill-GuiInstances })
+  [void]$form.ShowDialog()
+}
+
+if (-not $NoShortcuts -and ($Action -ne 'shortcuts')) { Ensure-Shortcuts }
+if ($Auto -and ($Action -eq 'gui')) { $Action = 'install' }
+
+if ($Action -eq 'gui') {
+  Show-Gui
   exit 0
 }
 
-Write-Step '下载 agent'
-New-Item -ItemType Directory -Force -Path $agentDir | Out-Null
+$code = 0
 try {
-  Invoke-WebRequest -UseBasicParsing -Uri ($Server + '/agent/latest.jar') -OutFile $jarPath
-} catch {
-  Write-Err ('下载失败：' + $_.Exception.Message)
-  Show-Err ('连不上服务端：' + $Server + $NL + $NL + $_.Exception.Message)
-  exit 4
-}
-Write-Ok ('已下载 ' + (Get-Item -LiteralPath $jarPath).Length + ' 字节')
-
-# 自更新壳：从内嵌 base64 释放（服务端不提供壳的下载端点），校验长度与 sha256。
-Write-Step '安装自更新壳'
-$bootB64 = @'
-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
-'@
-$bootOk = $false
-try {
-  $bootBytes = [Convert]::FromBase64String(($bootB64 -replace '\\s', ''))
-  [System.IO.File]::WriteAllBytes($bootPath, $bootBytes)
-  $bootLen = (Get-Item -LiteralPath $bootPath).Length
-  $bootSha = (Get-FileHash -LiteralPath $bootPath -Algorithm SHA256).Hash.ToLower()
-  if (($bootLen -eq 6172) -and ($bootSha -eq '677b6280fa7a96c555905a265fdf4b8d5a35193c7955af6fda78022e975b3915')) {
-    $bootOk = $true
-    Write-Ok ('自更新壳已就位（' + $bootLen + ' 字节），以后换版本自动生效')
-  } else {
-    Write-Warn2 ('壳校验不符（' + $bootLen + ' 字节），回退为直接挂 agent')
+  if ($Action -eq 'shortcuts') {
+    Ensure-Shortcuts -Force
+    Write-Ok '快捷方式已重建'
+    exit 0
+  }
+  $target = Get-TargetInstance
+  switch ($Action) {
+    'install' { Write-Host (Invoke-Install $target) }
+    'disable' { Write-Host (Invoke-Disable $target) }
+    'restore' { Write-Host (Invoke-Restore $target) }
+    'status' { Write-Host (Get-StatusText $target) }
   }
 } catch {
-  Write-Warn2 ('壳写入失败：' + $_.Exception.Message + '，回退为直接挂 agent')
+  Write-Err $_.Exception.Message
+  $code = 1
 }
-if (-not $bootOk) {
-  Remove-Item -LiteralPath $bootPath -Force -ErrorAction SilentlyContinue
-  # 回退：指向 agent 本体，功能照常，只是以后升级要手工换 jar
-  $agentArg = '-javaagent:' + $posixJar + '=' + $posixCfg
-  if ($posixJar -match '\\s') { $agentArg = '-javaagent:"' + $posixJar + '=' + $posixCfg + '"' }
-}
-
-
-Write-Step '写配置'
-$cfg = [ordered]@{
-  serverUrl              = $Server
-  instancePath           = $target.McDir
-  submitToken            = $Token
-  defaultProfile         = 'default'
-  maxSeconds             = 300
-  downloadThreads        = 4
-  stateFile              = 'state.json'
-  logFile                = 'agent.log'
-  ignoreGlobs            = @('**/*.disabled', '**/*.part', '**/*.tmp', '**/*.log')
-  keepGlobs              = @('mods/*.jar.disabled')
-  modsBlocking           = $true
-  modsBlockingSeconds    = 300
-  modsBlockingFailClosed = $true
-}
-
-# 继承已有配置里人手工调过的字段（这些字段丢一个就可能删错文件）
-if ($carry) {
-  if ($carry.keepGlobs) {
-    $merged = @(@($carry.keepGlobs) + @('mods/*.jar.disabled')) | Where-Object { $_ } | Select-Object -Unique
-    $cfg.keepGlobs = @($merged)
-  }
-  if ($carry.ignoreGlobs) {
-    $cfg.ignoreGlobs = @(@($carry.ignoreGlobs) + @('**/*.log')) | Where-Object { $_ } | Select-Object -Unique
-  }
-  if ($carry.accounts) { $cfg.accounts = $carry.accounts }
-  if ($null -ne $carry.fullCheck) { $cfg.fullCheck = $carry.fullCheck }
-  if ($carry.usernameWaitSeconds) { $cfg.usernameWaitSeconds = $carry.usernameWaitSeconds }
-  if ($carry.defaultProfile) { $cfg.defaultProfile = $carry.defaultProfile }
-}
-$json = $cfg | ConvertTo-Json -Depth 5
-[System.IO.File]::WriteAllText($cfgPath, $json, (New-Object System.Text.UTF8Encoding($false)))
-
-
-# ---------- 5. 改 instance.cfg ----------
-Write-Step '把 -javaagent 写进启动参数'
-if (-not (Test-Path -LiteralPath $target.InstCfg)) {
-  Write-Warn2 '这个实例没有 instance.cfg（可能不是 Prism），跳过自动挂载'
-  Write-Host ''
-  Write-Host '  请手动把下面这行加进启动器的 JVM 参数：' -ForegroundColor Yellow
-  Write-Host ('  ' + $agentArg) -ForegroundColor White
-} else {
-  $stamp = Get-Date -Format 'yyyyMMddHHmmss'
-  $bak = $target.InstCfg + '.bak-mcsync-' + $stamp
-  Copy-Item -LiteralPath $target.InstCfg -Destination $bak -Force
-  Write-Ok ('已备份 ' + (Split-Path $bak -Leaf))
-
-  $lines = [System.IO.File]::ReadAllLines($target.InstCfg)
-  $jvmOld = $null
-  $body = New-Object System.Collections.Generic.List[string]
-  foreach ($ln in $lines) {
-    $eq = $ln.IndexOf('=')
-    if ($eq -gt 0) {
-      $key = $ln.Substring(0, $eq).Trim()
-      if ($key -eq 'OverrideJavaArgs') { continue }
-      if ($key -eq 'JvmArgs') { $jvmOld = $ln.Substring($eq + 1); continue }
-    }
-    $body.Add($ln)
-  }
-
-  # 取出原有 JVM 参数，剔掉旧的同步器 -javaagent（mcsync / gtnh-sync 任一种写法），其余保留
-  $existing = ''
-  if ($jvmOld) { $existing = $jvmOld.Trim().Trim('"') }
-  if ($existing) {
-    $kept = @()
-    foreach ($tok in $existing.Split(' ')) {
-      $t = $tok.Trim()
-      if (-not $t) { continue }
-      if ($t -like '"-javaagent:*' -or $t -like '-javaagent:*') {
-        if ($t -like '*mcsync*' -or $t -like '*gtnh-sync*') { continue }
-      }
-      $kept += $tok
-    }
-    $existing = ($kept -join ' ').Trim()
-  }
-  $newJvm = $agentArg
-  if ($existing) { $newJvm = $existing + ' ' + $agentArg }
-
-  # 这两项必须落在 [General] 段内：Prism 只从 [General] 读 JvmArgs / OverrideJavaArgs。
-  # 老实现把两行追加到文件末尾，末尾是 [UI] 段，等于没写（2026-11-29 用户实测发现）。
-  $generalIdx = -1
-  for ($i = 0; $i -lt $body.Count; $i++) {
-    if ($body[$i].Trim() -eq '[General]') { $generalIdx = $i; break }
-  }
-
-  $out = New-Object System.Collections.Generic.List[string]
-  # 值带空格或 = 时 Prism 自己也用双引号包；照它的格式写，读回来才稳。
-  $jvmLine = 'JvmArgs="' + $newJvm + '"'
-  $payload = [string[]]@('OverrideJavaArgs=true', $jvmLine)
-  if ($generalIdx -ge 0) {
-    for ($i = 0; $i -lt $body.Count; $i++) {
-      $out.Add($body[$i])
-      if ($i -eq $generalIdx) { $out.AddRange($payload) }
-    }
-  } else {
-    $out.Add('[General]')
-    $out.AddRange($payload)
-    $out.Add('')
-    foreach ($ln in $body) { $out.Add($ln) }
-  }
-  [System.IO.File]::WriteAllLines($target.InstCfg, $out, (New-Object System.Text.UTF8Encoding($false)))
-
-  # 回读校验：两项必须都在 [General] 段内，且其它段里不许有残留。不成立就报错退出，不装成功。
-  $sec = ''
-  $okJvm = $false
-  $okOv = $false
-  $stray = $false
-  foreach ($ln in [System.IO.File]::ReadAllLines($target.InstCfg)) {
-    $t = $ln.Trim()
-    if ($t.StartsWith('[') -and $t.EndsWith(']')) { $sec = $t.Substring(1, $t.Length - 2); continue }
-    $eq = $ln.IndexOf('=')
-    if ($eq -le 0) { continue }
-    $key = $ln.Substring(0, $eq).Trim()
-    if ($key -eq 'JvmArgs') { if ($sec -eq 'General') { $okJvm = $true } else { $stray = $true } }
-    if ($key -eq 'OverrideJavaArgs') { if ($sec -eq 'General') { $okOv = $true } else { $stray = $true } }
-  }
-  if ((-not $okJvm) -or (-not $okOv) -or $stray) {
-    Write-Err '写入校验失败：JvmArgs / OverrideJavaArgs 没落在 [General] 段'
-    Show-Err ('instance.cfg 写入位置不对，已备份为：' + $NL + $bak + $NL + $NL + '请把这个文件发给维护者。')
-    exit 5
-  }
-  if ($existing) { Write-Ok 'instance.cfg 已更新（原有 JVM 参数已保留）' } else { Write-Ok 'instance.cfg 已更新' }
-}
-
-# ---------- 6. 收尾 ----------
-$logPath = Join-Path $agentDir 'setup.log'
-$summary = @(
-  '接入完成：' + $target.Name
-  ''
-  '  agent 目录 : ' + $agentDir
-  '  启动参数   : ' + $agentArg
-  '  实例目录   : ' + $target.McDir
-  ''
-  '下次在 Prism 里启动这个实例就会开始同步。'
-  '第一局会按库里的内容对齐 mods（可能要下载一会儿），对齐完再进游戏。'
-) -join $NL
-[System.IO.File]::WriteAllText($logPath, $summary, (New-Object System.Text.UTF8Encoding($false)))
-Write-Step '完成'
-Write-Host $summary -ForegroundColor Green
-Show-Msg $summary
-exit 0
+exit $code
 `;
 }

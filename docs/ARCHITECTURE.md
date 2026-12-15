@@ -204,6 +204,21 @@ mods 阶段删除单个文件失败时，重试 3 次、间隔 200 ms。仍然�
 `--upload-only` 退出码：`0` 上传成功或无待上传；`2` 配置/参数错；`4` 连不上服务端；
 `5` 上传请求失败（`failed > 0 && uploaded == 0`）。
 
+### 接入器（0.6.2 起）
+
+- `GET /api/agent/setup.cmd`（需管理台登录）生成内嵌服务地址与提交令牌的纯 ASCII `mcsync-setup.cmd`；
+  `GET /api/agent/setup.ps1`（公开）是主体脚本。首次运行把两者放到 `%LOCALAPPDATA%\MCSync\`，
+  并在桌面、开始菜单创建指向固定目录的 `MCSync 同步配置.lnk`（已存在不覆盖，工具内可重建）。
+- 实例目录是 `instance.cfg` 所在目录。游戏目录取 `<实例>\.minecraft`（不存在则用实例本身）；
+  若 `<实例>\.mcsync\agent-config.json` 已存在，按旧布局直接用实例目录，不在 `.minecraft` 下新建第二份。
+  agent 目录为 `<游戏目录>\.mcsync`，jar 放 `<游戏目录>\gtnh-sync-agent.jar`（启动前/退出后包装器从 `%~dp0..` 找它）。
+- 安装/修复只改 `instance.cfg` 的 `[General]` 三行：`OverrideCommands=true`、两条命令指向
+  `<游戏目录>\.mcsync\mcsync-prelaunch.cmd` / `mcsync-postexit.cmd`；写前备份 `.bak-mcsync-<时间戳>`，
+  写后按段回读校验，失败恢复备份并以非 0 退出。已有 `agent-config.json` 不覆盖。
+- 临时停用删除 `[General]` 的两条命令，保留 `OverrideCommands`、jar、配置与其它行；写
+  `.mcsync\mcsync-disabled.json`（`disabledAt`、`instanceCfg`、`backup`、`preLaunchCommand`、`postExitCommand`）。
+  恢复按标记把原两行逐字写回并校验，成功后删标记。
+
 阻塞范围只有 `mods`。其它目录出任何问题都不阻止游戏启动——这是刻意的：只有 mods 不一致会必然崩档，
 其余最多是配置/资源包没对齐。
 
