@@ -186,8 +186,34 @@ public class SyncAgent {
         }
     }
 
-    private static SyncResult sync(AgentConfig config, Path jarDir, AgentLog log, StdinReplayStream stdin) {
-        return sync(config, jarDir, log, stdin, null);
+    /**
+     * WO-16：退出游戏后只上传上次会话改过的乙类文件。
+     *
+     * <p>只做 {@link #prepare} + {@link PendingUploads#run}，不进入下载、合并、清理目录，
+     * 也不改 {@code state.version} / {@code alignedAt} / {@code profile}（只由
+     * PendingUploads 更新 {@code lastUploadedAt}）。上报只更新 {@code report} 的上传计数。</p>
+     */
+    public static SyncResult runUploadOnly(AgentConfig config, Path jarDir, AgentLog log,
+                                           StdinReplayStream stdin, SyncReport report) {
+        try {
+            SyncPreparation prep = prepare(config, jarDir, log, stdin);
+            if (!prep.ok()) {
+                recordPrepFailure(report, prep.failure);
+                return prep.failure;
+            }
+            PendingUploads.Result upload = PendingUploads.run(prep.session, prep.stateStore, prep.state, log);
+            if (report != null) {
+                report.uploaded(upload.uploaded);
+                report.uploadFailed(upload.failed);
+            }
+            if (upload.failed > 0 && upload.uploaded == 0) {
+                return SyncResult.of(SyncResult.EXIT_TRANSFER_FAILED, "upload failed");
+            }
+            return SyncResult.done(0, 0, 0, prep.manifest.version, prep.profile);
+        } catch (Throwable t) {
+            log.error("upload-only failed: " + t);
+            return SyncResult.of(SyncResult.EXIT_TRANSFER_FAILED, "upload failed: " + t);
+        }
     }
 
     private static SyncResult sync(AgentConfig config, Path jarDir, AgentLog log,

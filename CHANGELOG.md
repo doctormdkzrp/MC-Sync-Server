@@ -2,6 +2,17 @@
 
 本文件记录各版本的主要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.6.2] - 2026-12-16
+
+### 新增
+
+- 客户端 `sync --upload-only`：退出游戏后只上传本轮改过的个人数据，不下载、不删除、不合并；结果写 `.mcsync/last-upload.txt`，不覆盖 `last-sync.txt`。
+- 接入器新增 `mcsync-postexit.cmd` 模板与 `PostExitCommand` 写入；启动前 `--upload-pending` 继续作为兜底。
+
+### 修复
+
+- 启动前上传后重新拉取清单再规划校验，一次启动不再因服务端版本变化而校验失败。
+
 ## [0.4.0] - 2026-11-14
 
 从 GTNH 专用泛化为通用整合包同步工具，补齐部署与分发的完整链路。

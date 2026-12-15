@@ -30,6 +30,8 @@ public final class RunLogger implements AutoCloseable {
     public static final String LOG_DIR = ".mcsync/logs";
     /** 摘要文件（相对实例目录）。 */
     public static final String SUMMARY_FILE = ".mcsync/last-sync.txt";
+    /** 退出后只上传的摘要文件（相对实例目录，WO-16）。 */
+    public static final String UPLOAD_SUMMARY_FILE = ".mcsync/last-upload.txt";
     /** 保留多少份历史日志。 */
     public static final int KEEP_LOGS = 30;
 
@@ -71,6 +73,11 @@ public final class RunLogger implements AutoCloseable {
     /** {@code <实例>/.mcsync/last-sync.txt}。 */
     public static Path defaultSummaryFile(Path instance) {
         return instance.resolve(SUMMARY_FILE);
+    }
+
+    /** {@code <实例>/.mcsync/last-upload.txt}（WO-16：退出后只上传，不覆盖 last-sync.txt）。 */
+    public static Path defaultUploadSummaryFile(Path instance) {
+        return instance.resolve(UPLOAD_SUMMARY_FILE);
     }
 
     public Path logFile() {
@@ -167,6 +174,52 @@ public final class RunLogger implements AutoCloseable {
 
     public synchronized List<String> lines() {
         return new ArrayList<>(lines);
+    }
+
+    /** 退出后只上传在日志里的几行（WO-16）。 */
+    public void recordUpload(int uploaded, int failed) {
+        if (uploaded > 0) {
+            info("退出后上传：" + uploaded + " 个" + (failed > 0 ? "，失败 " + failed + " 个" : ""));
+        } else {
+            info("退出后上传：无待上传" + (failed > 0 ? "，失败 " + failed + " 个" : ""));
+        }
+    }
+
+    /** 退出后只上传的摘要正文（WO-16）。 */
+    public static String uploadSummaryText(int uploaded, int failed) {
+        StringBuilder out = new StringBuilder();
+        out.append(HEAD_STAMP.format(Instant.now().atZone(ZoneId.systemDefault())))
+            .append("  退出后上传").append(EOL);
+        out.append(PAD_PERSONAL);
+        if (uploaded > 0) {
+            out.append("上传 ").append(uploaded).append(" 个");
+        } else {
+            out.append("无待上传");
+        }
+        if (failed > 0) {
+            out.append("，失败 ").append(failed).append(" 个");
+        }
+        out.append(EOL);
+        return out.toString();
+    }
+
+    /** 写 {@code last-upload.txt}；写失败不抛（与 writeSummary 一致）。 */
+    public static void writeUploadSummary(Path file, int uploaded, int failed) {
+        if (file == null) {
+            return;
+        }
+        Path target = file.toAbsolutePath().normalize();
+        try {
+            Path parent = target.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            Files.writeString(target, uploadSummaryText(uploaded, failed), StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.WRITE);
+        } catch (Throwable ignored) {
+            // 摘要写不出来不影响上传结论。
+        }
     }
 
     /**

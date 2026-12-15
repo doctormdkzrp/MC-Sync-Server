@@ -197,6 +197,12 @@ public final class Main {
      * 启动器能判读的退出码（3 mods 删不掉 / 4 连不上 / 5 下载或校验失败 / 6 服务端版本落后）。</p>
      */
     private int sync(CliArgs args) {
+        // WO-16：退出后只上传。PostExitCommand 在游戏退出后跑，玩家不在屏幕前，不弹窗。
+        if (args.uploadOnly) {
+            SyncRun run = runSyncAttempt(args);
+            run.close();
+            return run.exitCode();
+        }
         SyncRun first = runSyncAttempt(args);
         if (first.exitCode() == SyncResult.OK) {
             first.close();
@@ -286,6 +292,9 @@ public final class Main {
         if (args.uploadPending) {
             config.uploadPending = true;
         }
+        if (args.uploadOnly) {
+            config.uploadOnly = true;
+        }
         if (args.instancePath != null && !args.instancePath.isEmpty()) {
             config.instancePath = args.instancePath;
         }
@@ -308,6 +317,10 @@ public final class Main {
         Path summaryFile = args.summaryFile != null && !args.summaryFile.isEmpty()
             ? resolveAgainst(instance, args.summaryFile)
             : RunLogger.defaultSummaryFile(instance);
+        if (args.uploadOnly) {
+            // WO-16：退出后只上传不覆盖 last-sync.txt（last-upload.txt 单独写）。
+            summaryFile = null;
+        }
 
         // 技术日志（AgentLog）保持老语义：跟配置文件放一起，方便人工排查。
         Path logBase = configPath.getParent() != null ? configPath.getParent() : jarDir;
@@ -320,22 +333,64 @@ public final class Main {
             // 阻塞阶段（测试、嵌入调用）会把 mods 规则误判成「已经对齐」而跳过同步。
             SyncAgent.beginStandaloneRun();
             SyncReport report = new SyncReport();
-            SyncResult result = SyncAgent.runSyncOnce(config, jarDir, techLog, null, report);
-            // 退出码先按失败分类映射，日志/摘要/JSON 都写映射后的码 —— 否则玩家看到的
-            // last-sync.txt 里是 1，启动器实际拿到的是 4，对不上就没法排查。
-            int code = exitCodeFor(result, report);
+            SyncResult result;
+            int code;
+            if (args.uploadOnly) {
+                result = SyncAgent.runUploadOnly(config, jarDir, techLog, null, report);
+                code = uploadExitCodeFor(result, report);
+                int uploaded = report.uploaded();
+                int uploadFailed = report.uploadFailed();
+                runLogger.recordUpload(uploaded, uploadFailed);
+                RunLogger.writeUploadSummary(RunLogger.defaultUploadSummaryFile(instance), uploaded, uploadFailed);
+            } else {
+                result = SyncAgent.runSyncOnce(config, jarDir, techLog, null, report);
+                // 退出码先按失败分类映射，日志/摘要/JSON 都写映射后的码 —— 否则玩家看到的
+                // last-sync.txt 里是 1，启动器实际拿到的是 4，对不上就没法排查。
+                code = exitCodeFor(result, report);
+            }
             SyncResult reported = result != null && result.exitCode == code
                 ? result : SyncResult.withExitCode(code, result, result == null ? "" : result.message);
-            runLogger.recordReport(report, reported);
-            runLogger.writeSummary(report, reported);
+            if (!args.uploadOnly) {
+                runLogger.recordReport(report, reported);
+                runLogger.writeSummary(report, reported);
+            }
             printSyncResult(reported, args.json);
             return new SyncRun(code, reported, report, config, runLogger, techLog);
         } catch (Throwable t) {
             runLogger.error("同步异常：" + t);
-            runLogger.writeSummary(null, null);
-            System.err.println("[gtnh-sync-agent] 同步失败：" + t);
-            return new SyncRun(SyncResult.FAILURES, null, null, config, runLogger, techLog);
+            if (args.uploadOnly) {
+                RunLogger.writeUploadSummary(RunLogger.defaultUploadSummaryFile(instance), 0, 1);
+            } else {
+                runLogger.writeSummary(null, null);
+            }
+            SyncResult failed = args.uploadOnly
+                ? SyncResult.of(SyncResult.EXIT_TRANSFER_FAILED, "upload failed: " + t)
+                : null;
+            int code = args.uploadOnly ? SyncResult.EXIT_TRANSFER_FAILED : SyncResult.FAILURES;
+            System.err.println((args.uploadOnly ? "[gtnh-sync-agent] 退出后上传失败：" : "[gtnh-sync-agent] 同步失败：") + t);
+            return new SyncRun(code, failed, null, config, runLogger, techLog);
         }
+    }
+
+    /**
+     * WO-16：退出后只上传的退出码。
+     *
+     * <p>0 成功/无待上传；4 连不上服务端；5 上传失败（由 SyncAgent 直接给出）；
+     * 2 配置或参数错误沿用现有码。{@link SyncReport.FAIL_CONNECT} 是主要判据，
+     * 因为 prepare 阶段对连不上服务端给的是老常量 {@code SERVER_UNREACHABLE=3}，
+     * 而 CLI 的 sync 语义里 3 是「mods 删不掉」，必须换成 4。</p>
+     */
+    static int uploadExitCodeFor(SyncResult result, SyncReport report) {
+        if (report != null && report.hasFailure(SyncReport.FAIL_CONNECT)) {
+            return SyncResult.EXIT_CONNECT_FAILED;
+        }
+        if (result == null) {
+            return SyncResult.FAILURES;
+        }
+        if (result.exitCode == SyncResult.SERVER_UNREACHABLE) {
+            return SyncResult.EXIT_CONNECT_FAILED;
+        }
+        return result.exitCode;
     }
 
     /**

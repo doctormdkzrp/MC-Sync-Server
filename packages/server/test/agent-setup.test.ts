@@ -15,6 +15,8 @@ import {
   patchInstanceCfg,
   patchJvmArgs,
   posixInstallScript,
+  postExitCommandLine,
+  postExitWrapperCmd,
   prelaunchCommandLine,
   readIniValue,
   toIniPath,
@@ -119,6 +121,51 @@ test("Linux/macOS 一键安装脚本：给出 instance.cfg 里要加的那一行
   assert.ok(body.includes("PreLaunchCommand="));
   assert.ok(body.includes("instance.cfg"));
   assert.ok(body.includes("mcsync-prelaunch.sh"));
+});
+
+// --- WO-16：退出后只上传 -----------------------------------------------------
+
+test("instance.cfg：PostExitCommand 与 PreLaunchCommand 同在 [General]，互不破坏", () => {
+  const pre = prelaunchCommandLine("E:\\PrismLauncher\\instances\\GTNH");
+  const exitLine = postExitCommandLine("E:\\PrismLauncher\\instances\\GTNH");
+  assert.equal(exitLine, 'cmd /c "E:/PrismLauncher/instances/GTNH/.mcsync/mcsync-postexit.cmd"');
+  assert.ok(!exitLine.includes("\\"), "必须正斜杠");
+  let content = patchInstanceCfg(CFG, "PreLaunchCommand", pre).content;
+  content = patchInstanceCfg(content, "PostExitCommand", exitLine).content;
+  const pre2 = patchInstanceCfg(content, "PreLaunchCommand", pre);
+  assert.equal(pre2.changed, false, "重复运行 PreLaunch 不改");
+  const again = patchInstanceCfg(pre2.content, "PostExitCommand", exitLine);
+  assert.equal(again.changed, false, "重复运行 PostExit 不改");
+  const lines = again.content.split("\n");
+  const general = lines.indexOf("[General]");
+  const ui = lines.indexOf("[UI]");
+  const preLine = lines.findIndex((l) => l.startsWith("PreLaunchCommand="));
+  const postLine = lines.findIndex((l) => l.startsWith("PostExitCommand="));
+  assert.ok(preLine > general && postLine > general && preLine < ui && postLine < ui);
+  assert.equal(readIniValue(again.content, "PreLaunchCommand"), pre);
+  assert.equal(readIniValue(again.content, "PostExitCommand"), exitLine);
+  assert.equal(readIniValue(again.content, "JvmArgs"), "-Xmx6G -XX:+UseG1GC");
+  assert.equal(again.content.split("\n").filter((l) => l.startsWith("PostExitCommand=")).length, 1, "不许重复行");
+});
+
+test("mcsync-postexit.cmd 模板：只上传、读 java-path.txt、透传 %*、带超时与退出码", () => {
+  const body = postExitWrapperCmd({ serverUrl: "http://192.168.50.203:38080" });
+  assert.ok(body.includes("sync --upload-only"), "必须只上传");
+  assert.ok(!body.includes("--upload-pending"), "不能走启动前兜底模式");
+  assert.ok(body.includes('--instance "%~dp0.."'), "--instance 是游戏目录");
+  assert.ok(body.includes("java-path.txt"));
+  assert.ok(body.includes("%*"), "透传参数");
+  assert.ok(body.includes("--max-seconds 120"), "必须有超时");
+  assert.ok(body.includes("exit /b %RC%"), "退出码透传");
+  assert.ok(body.includes("exit /b 0"), "缺 jar/配置不拦");
+  assert.ok(body.includes("mcsync-postexit"), "自说明");
+});
+
+test("Windows 一键安装脚本：写 PostExitCommand 与退出后包装器", () => {
+  const body = windowsInstallScript({ serverUrl: "http://192.168.50.203:38080" });
+  assert.ok(body.includes("PostExitCommand"));
+  assert.ok(body.includes("mcsync-postexit.cmd"));
+  assert.ok(body.includes("--upload-only"));
 });
 
 // --- 端点：/api/agent/install 与 /api/agent/prelaunch -----------------------

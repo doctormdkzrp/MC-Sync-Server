@@ -190,6 +190,20 @@ mods 阶段删除单个文件失败时，重试 3 次、间隔 200 ms。仍然�
 退出码 `3` 在两种用法下含义不同：javaagent 的 mods 阻塞阶段 = 拦下启动；命令行 `sync` 不进阻塞阶段，
 仍然表示服务端不可达。`0` 成功、`1` 有失败项、`2` 配置或参数错误两者一致。
 
+### 客户端上传时机（0.6.2 起）
+
+个人数据的两个上传时机：
+
+- **退出游戏后立即上传**：Prism 实例的 `PostExitCommand` 调 `mcsync-postexit.cmd` →
+  `sync --upload-only --no-gui`。只做 `prepare()` + `PendingUploads.run()`，不下载、不删除、不合并，
+  不改 `state.version` / `alignedAt` / `profile`；上传结果写 `.mcsync/last-upload.txt`。
+  缺少 jar/配置或上传失败都不影响游戏（命令在游戏退出后执行）。
+- **下次启动兜底**：`mcsync-prelaunch.cmd` → `sync --upload-pending`，按 mtime 补传上次没传成功的
+  个人数据，然后继续正常同步。退出后已传成功的文件，启动时自然无待上传。
+
+`--upload-only` 退出码：`0` 上传成功或无待上传；`2` 配置/参数错；`4` 连不上服务端；
+`5` 上传请求失败（`failed > 0 && uploaded == 0`）。
+
 阻塞范围只有 `mods`。其它目录出任何问题都不阻止游戏启动——这是刻意的：只有 mods 不一致会必然崩档，
 其余最多是配置/资源包没对齐。
 

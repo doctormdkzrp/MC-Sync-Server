@@ -177,6 +177,20 @@ public class CliArgsTest {
     }
 
     @Test
+    @DisplayName("--upload-only parses alongside --upload-pending without conflict")
+    void uploadOnlyAndUploadPendingCoexist() {
+        CliArgs args = CliArgs.parse(new String[]{
+            "sync", "--upload-only", "--upload-pending", "--no-gui"});
+        assertFalse(args.hasErrors(), String.valueOf(args.errors));
+        assertTrue(args.uploadOnly);
+        assertTrue(args.uploadPending);
+        assertTrue(args.noGui);
+        CliArgs only = CliArgs.parse(new String[]{"sync", "--upload-only"});
+        assertTrue(only.uploadOnly);
+        assertFalse(only.uploadPending);
+    }
+
+    @Test
     @DisplayName("Usage text lists every command and exit code")
     void usageMentionsCommandsAndExitCodes() {
         String usage = CliArgs.usage();

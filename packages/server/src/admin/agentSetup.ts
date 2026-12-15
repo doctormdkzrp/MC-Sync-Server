@@ -64,6 +64,16 @@ export function jvmAgentArg(jarPath: string, configPath: string): string {
   return `-javaagent:${toIniPath(jarPath)}=${toIniPath(configPath)}`;
 }
 
+/**
+ * 写进 instance.cfg 的 PostExitCommand 一行（不含 `Key=`，WO-16）。
+ *
+ * <p>路径一律正斜杠（同 {@link toIniPath}）；游戏目录下 `.mcsync` 里的退出后包装器。</p>
+ */
+export function postExitCommandLine(instanceDir: string): string {
+  const dir = toIniPath(instanceDir).replace(/\/+$/, "");
+  return `cmd /c "${dir}/.mcsync/mcsync-postexit.cmd"`;
+}
+
 function splitEol(content: string): { lines: string[]; eol: string } {
   const eol = content.includes("\r\n") ? "\r\n" : "\n";
   const lines = content.split(/\r?\n/);
@@ -186,6 +196,45 @@ exit /b %ERRORLEVEL%
 `);
 }
 
+/**
+ * 「退出后只上传」的包装器（Windows，WO-16）。
+ *
+ * <p>放在 `<游戏目录>/.mcsync/mcsync-postexit.cmd`：jar 在上一级（游戏目录），
+ * 配置与 java-path.txt 在本目录。只上传、不下载、不删除、不合并；无论成败都不影响游戏。</p>
+ */
+export function postExitWrapperCmd(ctx: AgentSetupCtx): string {
+  const c = norm(ctx);
+  return crlf(`@echo off
+rem ============================================================
+rem Minecraft 整合包同步 - 退出后上传包装器（Windows）
+rem 由安装脚本放到 <游戏目录>/.mcsync/，Prism 的 PostExitCommand 指向本文件（mcsync-postexit.cmd）
+rem 只上传个人数据：不下载、不删除、不合并；失败不影响游戏。
+rem ============================================================
+setlocal enableextensions
+
+set "AGENT_DIR=%~dp0"
+set "AGENT_JAR=%AGENT_DIR%..\\${c.jarName}"
+set "AGENT_CFG=%AGENT_DIR%${c.configName}"
+
+rem 优先用 java-path.txt 里写死的 java（启动器自带的 JRE 通常不在 PATH 里）
+set "JAVA_EXE=java"
+if exist "%AGENT_DIR%java-path.txt" set /p JAVA_EXE=<"%AGENT_DIR%java-path.txt"
+if /i "%JAVA_EXE%"=="java" (
+  where java >nul 2>nul
+  if errorlevel 1 (
+    if defined JAVA_HOME if exist "%JAVA_HOME%\\bin\\java.exe" set "JAVA_EXE=%JAVA_HOME%\\bin\\java.exe"
+  )
+)
+
+if not exist "%AGENT_JAR%" exit /b 0
+if not exist "%AGENT_CFG%" exit /b 0
+
+"%JAVA_EXE%" -jar "%AGENT_JAR%" sync --upload-only --no-gui --config "%AGENT_CFG%" --instance "%~dp0.." --max-seconds 120 %*
+set "RC=%ERRORLEVEL%"
+endlocal & exit /b %RC%
+`);
+}
+
 /** 启动前命令模式的一键安装脚本（Windows PowerShell）。 */
 export function windowsInstallScript(ctx: AgentSetupCtx): string {
   const c = norm(ctx);
@@ -231,6 +280,10 @@ Write-Host "从 \$Server 下载 agent ..." -ForegroundColor Cyan
 Invoke-WebRequest -Uri "\$Server/agent/latest.jar" -OutFile (Join-Path \$InstanceDir \$JarName) -UseBasicParsing
 Write-Host "下载预启动包装器 ..." -ForegroundColor Cyan
 Invoke-WebRequest -Uri "\$Server/api/agent/prelaunch?os=windows" -OutFile (Join-Path \$AgentDir "mcsync-prelaunch.cmd") -UseBasicParsing
+Write-Host "写入退出后上传包装器 ..." -ForegroundColor Cyan
+\$postExit = @'
+${postExitWrapperCmd(ctx)}'@
+[System.IO.File]::WriteAllText((Join-Path \$AgentDir "mcsync-postexit.cmd"), \$postExit, (New-Object System.Text.UTF8Encoding(\$false)))
 
 \$cfg = [ordered]@{
   serverUrl       = \$Server
@@ -284,18 +337,25 @@ if (\$Mode -eq "javaagent") {
 } else {
   \$posix = \$InstanceDir.Replace("\\", "/")
   \$want = 'cmd /c "' + \$posix + '/.mcsync/mcsync-prelaunch.cmd"'
+  \$wantExit = 'cmd /c "' + \$posix + '/.mcsync/mcsync-postexit.cmd"'
   \$range = Get-SectionRange \$lines "General"
   if (\$null -eq \$range) {
     \$lines.Insert(0, "[General]")
     \$lines.Insert(1, "PreLaunchCommand=\$want")
+    \$lines.Insert(2, "PostExitCommand=\$wantExit")
   } else {
     \$found = \$false
     for (\$i = \$range.Start + 1; \$i -le \$range.End; \$i++) {
       if (\$lines[\$i] -match '^\\s*PreLaunchCommand\\s*=') { \$lines[\$i] = "PreLaunchCommand=\$want"; \$found = \$true }
     }
     if (-not \$found) { \$lines.Insert(\$range.Start + 1, "PreLaunchCommand=\$want") }
+    \$foundExit = \$false
+    for (\$i = \$range.Start + 1; \$i -le \$range.End; \$i++) {
+      if (\$lines[\$i] -match '^\\s*PostExitCommand\\s*=') { \$lines[\$i] = "PostExitCommand=\$wantExit"; \$foundExit = \$true }
+    }
+    if (-not \$foundExit) { \$lines.Insert(\$range.Start + 1, "PostExitCommand=\$wantExit") }
   }
-  Write-Host "已写入 PreLaunchCommand" -ForegroundColor Green
+  Write-Host "已写入 PreLaunchCommand 与 PostExitCommand" -ForegroundColor Green
 }
 
 \$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -311,9 +371,12 @@ Copy-Item -LiteralPath \$CfgPath -Destination \$backup -Force
 if (\$null -ne \$afterRange) {
   for (\$i = \$afterRange.Start + 1; \$i -le \$afterRange.End; \$i++) {
     if (\$Mode -eq "javaagent") { if (\$afterLines[\$i] -match '^\\s*JvmArgs\\s*=.*-javaagent:') { \$ok = \$true } }
-    else { if (\$afterLines[\$i] -match '^\\s*PreLaunchCommand\\s*=') { \$ok = \$true } }
+    else { if (\$afterLines[\$i] -match '^\\s*PreLaunchCommand\\s*=' -and \$afterLines[\$i] -match '^\\s*PostExitCommand\\s*=') { \$ok = \$true } }
+    if (\$Mode -ne "javaagent" -and \$afterLines[\$i] -match '^\\s*PreLaunchCommand\\s*=') { \$hasPre = \$true }
+    if (\$Mode -ne "javaagent" -and \$afterLines[\$i] -match '^\\s*PostExitCommand\\s*=') { \$hasPost = \$true }
   }
 }
+if (\$Mode -ne "javaagent") { \$ok = (\$hasPre -eq \$true -and \$hasPost -eq \$true) }
 if (-not \$ok) {
   Copy-Item -LiteralPath \$backup -Destination \$CfgPath -Force
   Write-Host "回读校验失败，已还原备份：\$backup" -ForegroundColor Red
@@ -324,7 +387,7 @@ Write-Host ""
 Write-Host "装好了：" -ForegroundColor Green
 Write-Host "  agent    $(Join-Path \$InstanceDir \$JarName)"
 Write-Host "  配置     $(Join-Path \$AgentDir \$ConfigName)"
-Write-Host "  包装器   $(Join-Path \$AgentDir 'mcsync-prelaunch.cmd')"
+Write-Host "  包装器   $(Join-Path \$AgentDir 'mcsync-prelaunch.cmd') / mcsync-postexit.cmd"
 Write-Host "  备份     \$backup"
 Write-Host "Prism 里点「启动」就会先同步再进游戏（$Mode 模式）。" -ForegroundColor Green
 exit 0
