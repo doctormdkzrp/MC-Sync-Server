@@ -229,6 +229,31 @@ public class SyncAgent {
                 report.uploaded(upload.uploaded);
                 report.uploadFailed(upload.failed);
             }
+            // WO-15：上传会把服务端版本抬高一版，个人文件的 sha256 跟着变。
+            // 不刷新清单的话本轮下载仍按上传前的旧 hash 校验，首跑必报 hash mismatch。
+            if (upload.uploaded > 0) {
+                Manifest refreshed = http.fetchManifest(profile);
+                if (refreshed != null) {
+                    manifest = refreshed;
+                    prep.manifest = refreshed;
+                    current.unionRules.clear();
+                    current.keyRules.clear();
+                    collectRules(current, refreshed);
+                    current.manifestVersion = refreshed.version;
+                    if (report != null) {
+                        report.manifest(refreshed.version);
+                    }
+                    log.info("manifest refreshed after upload: version=" + refreshed.version);
+                    if (report != null && state.version > 0 && manifest.version < state.version) {
+                        String detail = "服务端版本 " + manifest.version + " 低于本机已同步版本 " + state.version;
+                        log.error(detail + "，拒绝同步（服务端回滚了？）");
+                        report.addFailure(SyncReport.FAIL_VERSION, "", detail);
+                        return SyncResult.of(SyncResult.FAILURES, detail);
+                    }
+                } else {
+                    log.warn("manifest refresh after upload failed, continuing with version " + manifest.version);
+                }
+            }
         }
 
         long deadline = System.nanoTime() + (long) config.maxSeconds * 1_000_000_000L;
