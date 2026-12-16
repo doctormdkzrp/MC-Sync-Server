@@ -22,10 +22,23 @@
    - 中文 `rem` 注释改成英文 ASCII（如 `rem Minecraft modpack sync - pre-launch wrapper`）；
    - 模板里所有非 ASCII 字符清零，PS 写盘时用 ASCII / CP936 均可（结果字节必须全 ASCII）；功能行里的 `echo ...` 已是 ASCII，不动。
 3. **`setup.cmd` 壳**：已是 ASCII-only，不动。
-4. **真机执行验证必过**：GBK 的 `setup.ps1` 里含中文（`MCSync 同步配置` 快捷方式名、「安装 / 修复接线」按钮、「临时停用同步」等）。PowerShell 5.1 按 CP936 读它要能正常解析并列中文，不能出 `Unexpected token` 或乱码弹窗。
+4. **真机执行验证必过**：GBK 的 `setup.ps1` 里含中文（`MCSync 同步配置` 快捷方式名、「安装 / 修复接线」按钮、「临时停用同步」等）。PowerShell 5.1 按 CP936 读它要能正常解析并显示中文，不能出 `Unexpected token` 或乱码弹窗。
 5. `docs/`（`ARCHITECTURE.md`、`ADMIN_API.md` 里的编码口径）与单测同步更新。
 
+## 前端下载入口（2026-12-16 用户追加，同本单一起做）
+
+现在面板四个页面（总览 / Mods / 同步配置 / 系统）没有任何地方能点到 `setup.cmd`，只能记直链，用户不接受。在 `packages/web/src/views/Settings.vue` 的 agent 折叠组里（现有「下载 jar」「上传新版本」旁边）加一个按钮：
+
+- 文案：**`下载一键接入器（.cmd）`**；
+- 点击：同源触发下载 `/api/agent/setup.cmd`（浏览器已带登录 cookie，直接 `window.location.href` 或同源 `<a download>` 均可）；
+- 说明文字（放在按钮旁或下方一行小字）：写明「含提交令牌，请勿外发；拷到要接入的机器双击，选实例后点安装」；
+- 按钮在未登录时页面本来就进不来，不需要额外判断；不加二次确认弹窗；
+- 不改其它页面、不改后端；`docs/ADMIN_API.md` 若有面板入口清单则补一行。
+
 ## 测试（改/加）
+
+- 前端 `npm run build` 过；
+- 现有 Playwright/单测（若有）不挂；无浏览器单测的内容由 Hermes 在真浏览器验收「系统」页按钮可见、点击后下载到 1373 字节级 `.cmd`（含 serverUrl/token）；
 
 - 原「setup.ps1 带 BOM」的断言改为：响应体以 GBK 解码等于 `setupPs1()`，不以 `EF BB BF` 开头，按 UTF-8 严格解码会抛错/不成立；
 - 包装器模板：非 ASCII 字符计数 = 0；
